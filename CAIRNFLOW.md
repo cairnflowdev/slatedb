@@ -32,5 +32,7 @@ been proposed upstream yet.
 | Test that a retry of an applied final commit raises no signal | Regression test for the compactor's restart path. | fork only |
 | Run one compaction job per destination | Two external submissions (`Admin::submit_compaction`) that name one destination were both promoted and claimed; the executor panicked and the database failed at every later open. Promotion, reclaim and the worker's claim now keep one job per destination. Plus a fix of a test that depended on the order of two ids made in one millisecond. | fork only |
 | Record the final status of each finished compaction once | A job that finished after a job with a higher id left the `.compactions` ledger without any stored version saying how it ended; the next stored version now keeps it once. | fork only |
+| Add `DbBuilder::with_flush_runtime` | Runs `MemtableFlusher` (L0 SST uploaders, tracker and manifest writer) on a separate runtime from the caller's batch-writer runtime. | fork only |
+| Skip `WriteBatch::keys()` allocation when no transactions are active and add `WriteBatch::delete_bytes` | Fast path in `TransactionManager::commit_write_batch` takes a read lock when `active_txns` is empty to advance `committed_seq` without cloning a `HashSet<Bytes>`; `delete_bytes` avoids copying an already-owned key. | fork only |
 
 `git diff v0.18.1 <this branch>` lists the modified files.

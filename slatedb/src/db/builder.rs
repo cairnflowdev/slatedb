@@ -190,6 +190,7 @@ pub struct DbBuilder<P: Into<Path>> {
     system_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
     write_runtime: Option<Handle>,
+    flush_runtime: Option<Handle>,
     compactor_builder: Option<CompactorBuilder<Path>>,
     gc_builder: Option<GarbageCollectorBuilder<Path>>,
     fp_registry: Arc<FailPointRegistry>,
@@ -224,6 +225,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             system_clock: None,
             gc_runtime: None,
             write_runtime: None,
+            flush_runtime: None,
             compactor_builder: None,
             gc_builder: None,
             fp_registry: Arc::new(FailPointRegistry::new()),
@@ -374,6 +376,14 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// [`enable_time`]: tokio::runtime::Builder::enable_time
     pub fn with_write_runtime(mut self, runtime: Handle) -> Self {
         self.write_runtime = Some(runtime);
+        self
+    }
+
+    /// Runs the memtable flusher tasks (L0 SST uploaders, flush tracker and manifest
+    /// writer) on `runtime` instead of the runtime the database is built on, while
+    /// keeping the hot-path batch-writer on its own runtime.
+    pub fn with_flush_runtime(mut self, runtime: Handle) -> Self {
+        self.flush_runtime = Some(runtime);
         self
     }
 
@@ -956,10 +966,11 @@ impl<P: Into<Path>> DbBuilder<P> {
 
         // Start the memtable flusher before WAL replay so that
         // replayed immutable memtables can be flushed concurrently.
+        let flush_handle = self.flush_runtime.as_ref().unwrap_or(&tokio_handle);
         memtable_flusher.start(
             inner.clone(),
             manifest,
-            &tokio_handle,
+            flush_handle,
             &task_executor,
             inner.status_manager.as_ref(),
             compaction_signals.clone(),
@@ -3018,6 +3029,43 @@ mod tests {
 
         // Close flushes through the batch-writer and joins it.
         writer.block_on(db.close()).expect("failed to close db");
+    }
+
+    #[test]
+    fn test_flush_runtime_serves_flushes_and_close() {
+        let caller = RuntimeBuilder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("failed to build caller runtime");
+        let flusher = Runtime::new().expect("failed to build flush runtime");
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = caller
+            .block_on(
+                crate::Db::builder(
+                    Path::from("test_flush_runtime_serves_flushes_and_close"),
+                    object_store,
+                )
+                .with_flush_runtime(flusher.handle().clone())
+                .build(),
+            )
+            .expect("failed to build db");
+
+        caller.block_on(async {
+            db.put(b"k1", b"v1").await.expect("failed to put");
+            db.flush_with_options(crate::config::FlushOptions {
+                flush_type: crate::config::FlushType::MemTable,
+            })
+            .await
+            .expect("failed to flush memtable");
+            let value = db
+                .get(b"k1")
+                .await
+                .expect("failed to get")
+                .expect("expected flushed value");
+            assert_eq!(value.as_ref(), b"v1");
+            db.close().await.expect("failed to close db");
+        });
     }
 
     #[tokio::test]
