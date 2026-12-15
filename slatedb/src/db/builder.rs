@@ -1407,10 +1407,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     }
 
     /// Limits total concurrent subcompactions across databases sharing the same semaphore.
-    pub fn with_concurrency_semaphore(
-        mut self,
-        semaphore: Arc<tokio::sync::Semaphore>,
-    ) -> Self {
+    pub fn with_concurrency_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
         self.concurrency_semaphore = Some(semaphore);
         self
     }
