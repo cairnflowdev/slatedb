@@ -37,5 +37,6 @@ been proposed upstream yet.
 | Add `CompactorBuilder::with_concurrency_semaphore` | Bounds total concurrent subcompactions across all range databases sharing one node so a single hot range can burst while many ranges compacting together stay within RAM limits. | fork only |
 | Probe local disk cache for compactor reads (`GetAction::Probe`) | Serves freshly flushed L0 SSTs from local disk cache during compaction without populating the cache on misses; validation retries still refetch from upstream (`DC2`). | fork only |
 | Embedded in-process compaction fast path (`CompactorOptions::embedded_fast_path`) | Keeps routine scheduler-proposed compactions in memory on the embedded coordinator+executor with zero `.compactions` PUT/GETs while keeping external `Admin::submit_compaction` jobs on `.compactions`; protects in-flight outputs from GC via `EmbeddedCompactionState` (compactor-epoch fence + local active watermark) and `local_job_spill_after`. | fork only |
+| Scope shared `DbCache` keys by origin `compacted` directory and remove `Box::pin` from `spawn_hook` | Cloned/split sibling databases reuse cached parent SST blocks in a shared `DbCache` while databases at different paths stay isolated even with identical seeds; `spawn_hook::Scoped` uses structural pinning with zero heap allocation. | fork only |
 
 `git diff v0.18.1 <this branch>` lists the modified files.

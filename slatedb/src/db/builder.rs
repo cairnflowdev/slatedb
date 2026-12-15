@@ -694,12 +694,15 @@ impl<P: Into<Path>> DbBuilder<P> {
         // Create path resolver and table store
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let db_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(DbCacheWrapper::new(
-                db_cache.cache.clone(),
-                &recorder,
-                system_clock.clone(),
-                db_cache.db_cache_id,
-            )) as Arc<dyn DbCache>
+            Arc::new(
+                DbCacheWrapper::new(
+                    db_cache.cache.clone(),
+                    &recorder,
+                    system_clock.clone(),
+                    db_cache.db_cache_id,
+                )
+                .with_path_resolver(path_resolver.clone()),
+            ) as Arc<dyn DbCache>
         });
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_main_object_store.clone(),
@@ -2220,13 +2223,17 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             (None, _) => HashMap::new(),
         };
 
+        let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let wrapped_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(DbCacheWrapper::new(
-                db_cache.cache.clone(),
-                &recorder,
-                self.system_clock.clone(),
-                db_cache.db_cache_id,
-            )) as Arc<dyn DbCache>
+            Arc::new(
+                DbCacheWrapper::new(
+                    db_cache.cache.clone(),
+                    &recorder,
+                    self.system_clock.clone(),
+                    db_cache.db_cache_id,
+                )
+                .with_path_resolver(path_resolver.clone()),
+            ) as Arc<dyn DbCache>
         });
 
         let sst_format = SsTableFormat {
@@ -2234,7 +2241,6 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             block_transformer: self.block_transformer,
             ..SsTableFormat::default()
         };
-        let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let fp_registry = Arc::new(FailPointRegistry::new());
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_object_store,

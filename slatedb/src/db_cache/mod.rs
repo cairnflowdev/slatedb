@@ -728,12 +728,13 @@ pub(crate) struct DbCacheWrapper {
     stats: DbCacheStats,
     system_clock: Arc<dyn SystemClock>,
     cache: Arc<dyn DbCache>,
-    /// Identifier applied to every key passed through this wrapper, supplied by
-    /// the caller of [`Self::new`]. This prevents different `DbCacheWrapper`
-    /// instances backed by different logical `Db`s from clobbering each other's entries
-    /// in a cache they share. `0` is a valid choice when only one instance will ever
-    /// use this cache.
+    /// Identifier applied to keys when no [`PathResolver`] is attached, and
+    /// flushed on [`Self::flush_to_disk`].
     db_cache_id: u64,
+    /// When present, compacted SST cache keys are scoped by a deterministic
+    /// hash of the SST's origin `compacted` directory so split/cloned siblings
+    /// share cached blocks while separate DB paths stay isolated.
+    path_resolver: Option<crate::paths::PathResolver>,
     // Records the last time that the wrapper logged an error from the wrapped cache at error
     // level. Used to ensure we only log at error level once every ERROR_LOG_INTERVAL.
     last_err_log_time: Mutex<Option<DateTime<Utc>>>,
@@ -750,9 +751,15 @@ impl DbCacheWrapper {
             stats: DbCacheStats::new(recorder),
             cache,
             db_cache_id,
+            path_resolver: None,
             last_err_log_time: Mutex::new(None),
             system_clock,
         }
+    }
+
+    pub(crate) fn with_path_resolver(mut self, path_resolver: crate::paths::PathResolver) -> Self {
+        self.path_resolver = Some(path_resolver);
+        self
     }
 }
 
@@ -762,7 +769,11 @@ const ERROR_LOG_INTERVAL: TimeDelta = TimeDelta::seconds(1);
 
 impl DbCacheWrapper {
     fn scoped_key(&self, key: &CachedKey) -> CachedKey {
-        key.with_scope(self.db_cache_id)
+        let scope = match &self.path_resolver {
+            Some(pr) => pr.compacted_scope_id(&key.sst_id),
+            None => self.db_cache_id,
+        };
+        key.with_scope(scope)
     }
 
     fn record_fetch_outcome(&self, block_type: &str, result: &Result<CacheFetch, crate::Error>) {
@@ -919,7 +930,14 @@ impl DbCache for DbCacheWrapper {
     }
 
     async fn flush_to_disk(&self) -> Result<(), crate::Error> {
-        self.cache.flush_scope(self.db_cache_id).await
+        self.cache.flush_scope(self.db_cache_id).await?;
+        if let Some(pr) = &self.path_resolver {
+            let own_scope = pr.own_compacted_scope_id();
+            if own_scope != self.db_cache_id {
+                self.cache.flush_scope(own_scope).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn fetch_block(

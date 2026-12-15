@@ -12580,6 +12580,184 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_shared_cache_isolates_same_seed_dbs_at_different_paths() {
+        use crate::db_cache::foyer::FoyerCache;
+        use crate::db_cache::DbCache;
+        use slatedb_common::clock::MockSystemClock;
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let shared_cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new());
+        let clock_a = Arc::new(MockSystemClock::with_time(1_700_000_000_000));
+        let clock_b = Arc::new(MockSystemClock::with_time(1_700_000_000_000));
+
+        let db_a = Db::builder("/tmp/shared_seed_a", object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_seed(42)
+            .with_system_clock(clock_a)
+            .with_db_cache(shared_cache.clone(), 1)
+            .build()
+            .await
+            .unwrap();
+        let db_b = Db::builder("/tmp/shared_seed_b", object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_seed(42)
+            .with_system_clock(clock_b)
+            .with_db_cache(shared_cache.clone(), 2)
+            .build()
+            .await
+            .unwrap();
+
+        db_a.put(b"k", b"val_from_a").await.unwrap();
+        db_a.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db_b.put(b"k", b"val_from_b").await.unwrap();
+        db_b.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+
+        // Confirm the test is non-vacuous: identical seed + clock produced the exact same L0 ULID.
+        let sst_a = db_a.manifest().l0().front().unwrap().sst.id;
+        let sst_b = db_b.manifest().l0().front().unwrap().sst.id;
+        assert_eq!(
+            sst_a, sst_b,
+            "expected identical deterministic L0 SST ULIDs"
+        );
+
+        assert_eq!(
+            db_a.get(b"k").await.unwrap(),
+            Some(Bytes::from("val_from_a"))
+        );
+        assert_eq!(
+            db_b.get(b"k").await.unwrap(),
+            Some(Bytes::from("val_from_b"))
+        );
+
+        db_a.close().await.unwrap();
+        db_b.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_shared_cache_reuses_parent_blocks_in_split_clones() {
+        use crate::admin::AdminBuilder;
+        use crate::db::builder::CloneSourceSpec;
+        use crate::db_cache::foyer::FoyerCache;
+        use crate::db_cache::stats::ACCESS_COUNT;
+        use crate::db_cache::DbCache;
+        use slatedb_common::metrics::{lookup_metric_with_labels, DefaultMetricsRecorder};
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let shared_cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new());
+
+        // Populate parent DB and warm the shared block cache.
+        let parent = Db::builder("/tmp/split_cache_parent", object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_db_cache(shared_cache.clone(), 0)
+            .build()
+            .await
+            .unwrap();
+        parent.put(b"a_key", b"alpha_val").await.unwrap();
+        parent.put(b"z_key", b"omega_val").await.unwrap();
+        parent
+            .flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            parent.get(b"a_key").await.unwrap(),
+            Some(Bytes::from("alpha_val"))
+        );
+        assert_eq!(
+            parent.get(b"z_key").await.unwrap(),
+            Some(Bytes::from("omega_val"))
+        );
+        parent.close().await.unwrap();
+
+        // Clone into two split siblings sharing the same block cache with distinct db_cache_ids.
+        let admin_l = AdminBuilder::new("/tmp/split_cache_left", object_store.clone()).build();
+        admin_l
+            .create_clone_builder_from_source(CloneSourceSpec::new("/tmp/split_cache_parent"))
+            .build()
+            .await
+            .unwrap();
+        let admin_r = AdminBuilder::new("/tmp/split_cache_right", object_store.clone()).build();
+        admin_r
+            .create_clone_builder_from_source(CloneSourceSpec::new("/tmp/split_cache_parent"))
+            .build()
+            .await
+            .unwrap();
+
+        let rec_l = Arc::new(DefaultMetricsRecorder::new());
+        let left = Db::builder("/tmp/split_cache_left", object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_db_cache(shared_cache.clone(), 1)
+            .with_metrics_recorder(rec_l.clone())
+            .build()
+            .await
+            .unwrap();
+        let rec_r = Arc::new(DefaultMetricsRecorder::new());
+        let right = Db::builder("/tmp/split_cache_right", object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_db_cache(shared_cache.clone(), 2)
+            .with_metrics_recorder(rec_r.clone())
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            left.get(b"a_key").await.unwrap(),
+            Some(Bytes::from("alpha_val"))
+        );
+        assert_eq!(
+            right.get(b"z_key").await.unwrap(),
+            Some(Bytes::from("omega_val"))
+        );
+
+        let hit = |rec: &DefaultMetricsRecorder| {
+            lookup_metric_with_labels(
+                rec,
+                ACCESS_COUNT,
+                &[("entry_kind", "data_block"), ("result", "hit")],
+            )
+            .unwrap_or(0)
+        };
+        let miss = |rec: &DefaultMetricsRecorder| {
+            lookup_metric_with_labels(
+                rec,
+                ACCESS_COUNT,
+                &[("entry_kind", "data_block"), ("result", "miss")],
+            )
+            .unwrap_or(0)
+        };
+        assert!(
+            hit(&rec_l) > 0,
+            "left clone should hit parent's cached data block"
+        );
+        assert_eq!(
+            miss(&rec_l),
+            0,
+            "left clone should have zero data block misses for cached parent SST"
+        );
+        assert!(
+            hit(&rec_r) > 0,
+            "right clone should hit parent's cached data block"
+        );
+        assert_eq!(
+            miss(&rec_r),
+            0,
+            "right clone should have zero data block misses for cached parent SST"
+        );
+
+        left.close().await.unwrap();
+        right.close().await.unwrap();
+    }
+
     #[allow(deprecated)] // `CachedObjectStore` is deprecated.
     mod object_store_cache {
         use super::*;
