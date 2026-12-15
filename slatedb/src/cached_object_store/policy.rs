@@ -21,17 +21,17 @@ impl GetPolicy for DefaultGetPolicy {
             return GetAction::Bypass;
         };
 
-        // Compactor reads are one shot large scans that are not worth caching
-        // and GC doesn't issue any reads that would benefit from caching.
-        // Both bypass the cache. WAL reads are mainly during startup so they
-        // bypass the cache.
-        if matches!(tag.kind, TableStoreKind::Compactor | TableStoreKind::GC)
-            || tag.sst_type == SstType::Wal
-        {
+        // GC and WAL reads always bypass the disk cache.
+        if tag.kind == TableStoreKind::GC || tag.sst_type == SstType::Wal {
             GetAction::Bypass
         } else if tag.retry.is_some() {
-            // A reissued, non-bypassed read refetches.
+            // Reissued reads (after a block CRC/decode failure) refetch from upstream
+            // and replace any corrupt local part — including for the compactor (DC2).
             GetAction::Refetch
+        } else if tag.kind == TableStoreKind::Compactor {
+            // Serve freshly flushed L0 SSTs from local disk when already cached,
+            // without polluting the disk cache on misses for cold sorted runs.
+            GetAction::Probe
         } else {
             GetAction::ReadThrough
         }
@@ -97,6 +97,9 @@ pub(crate) enum GetAction {
     /// Used when a read is reissued after a validation failure, so a corrupt
     /// local part is replaced rather than served again.
     Refetch,
+    /// Serve from cache when all requested parts are already on disk; on any miss
+    /// read directly from upstream without saving into the cache.
+    Probe,
     /// Read through the cache: serve from cache, or on a miss fetch from
     /// upstream and admit the parts subject to the entry admission policy.
     ReadThrough,
@@ -155,10 +158,10 @@ mod tests {
     }
 
     #[rstest]
-    // Compactor and GC reads bypass regardless of sst type or retry.
+    // Compactor probes cached parts on first read, and refetches on validation retry.
     #[case(
         Some(tag(TableStoreKind::Compactor, SstType::Compacted, None)),
-        GetAction::Bypass
+        GetAction::Probe
     )]
     #[case(
         Some(tag(
@@ -166,7 +169,7 @@ mod tests {
             SstType::Compacted,
             Some(RetryReason::CrcMismatch)
         )),
-        GetAction::Bypass
+        GetAction::Refetch
     )]
     #[case(
         Some(tag(TableStoreKind::GC, SstType::Compacted, None)),

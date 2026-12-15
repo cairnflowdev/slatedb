@@ -34,5 +34,7 @@ been proposed upstream yet.
 | Record the final status of each finished compaction once | A job that finished after a job with a higher id left the `.compactions` ledger without any stored version saying how it ended; the next stored version now keeps it once. | fork only |
 | Add `DbBuilder::with_flush_runtime` | Runs `MemtableFlusher` (L0 SST uploaders, tracker and manifest writer) on a separate runtime from the caller's batch-writer runtime. | fork only |
 | Skip `WriteBatch::keys()` allocation when no transactions are active and add `WriteBatch::delete_bytes` | Fast path in `TransactionManager::commit_write_batch` takes a read lock when `active_txns` is empty to advance `committed_seq` without cloning a `HashSet<Bytes>`; `delete_bytes` avoids copying an already-owned key. | fork only |
+| Add `CompactorBuilder::with_concurrency_semaphore` | Bounds total concurrent subcompactions across all range databases sharing one node so a single hot range can burst while many ranges compacting together stay within RAM limits. | fork only |
+| Probe local disk cache for compactor reads (`GetAction::Probe`) | Serves freshly flushed L0 SSTs from local disk cache during compaction without populating the cache on misses; validation retries still refetch from upstream (`DC2`). | fork only |
 
 `git diff v0.18.1 <this branch>` lists the modified files.

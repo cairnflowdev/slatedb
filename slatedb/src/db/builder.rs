@@ -1344,6 +1344,7 @@ pub struct CompactorBuilder<P: Into<Path>> {
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
+    concurrency_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
 }
@@ -1368,6 +1369,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             filter_policies: default_filter_policies(),
             sst_block_size: None,
             sst_block_alignment: false,
+            concurrency_semaphore: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
         }
@@ -1391,6 +1393,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             filter_policies: self.filter_policies,
             sst_block_size: self.sst_block_size,
             sst_block_alignment: self.sst_block_alignment,
+            concurrency_semaphore: self.concurrency_semaphore,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
         }
@@ -1400,6 +1403,15 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     #[allow(unused)]
     pub fn with_runtime(mut self, compaction_runtime: Handle) -> Self {
         self.compaction_runtime = compaction_runtime;
+        self
+    }
+
+    /// Limits total concurrent subcompactions across databases sharing the same semaphore.
+    pub fn with_concurrency_semaphore(
+        mut self,
+        semaphore: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.concurrency_semaphore = Some(semaphore);
         self
     }
 
@@ -1615,7 +1627,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         )
         .await?;
         let worker = options.worker.clone().map(|worker_options| {
-            CompactionWorkerHandler::build_worker_handler(
+            CompactionWorkerHandler::build_worker_handler_with_semaphore(
                 manifest_store,
                 compactions_store,
                 table_store,
@@ -1627,6 +1639,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
                 self.system_clock,
                 self.fp_registry,
                 self.merge_operator,
+                self.concurrency_semaphore,
                 #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier,
             )

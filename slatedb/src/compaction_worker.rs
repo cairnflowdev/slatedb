@@ -239,6 +239,7 @@ impl CompactionWorkerHandler {
     /// Builds the worker's [`CompactionWorkerHandler`] and the receiver that
     /// the handler reads completion messages from. Shared between the
     /// standalone `run()` path and the embedded-worker path in `Compactor::run`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_worker_handler(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
@@ -258,6 +259,45 @@ impl CompactionWorkerHandler {
         CompactionWorkerHandler,
         async_channel::Receiver<WorkerMessage>,
     ) {
+        Self::build_worker_handler_with_semaphore(
+            manifest_store,
+            compactions_store,
+            table_store,
+            options,
+            worker_runtime,
+            rand,
+            stats,
+            recorder,
+            system_clock,
+            fp_registry,
+            merge_operator,
+            None,
+            #[cfg(feature = "compaction_filters")]
+            compaction_filter_supplier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_worker_handler_with_semaphore(
+        manifest_store: Arc<ManifestStore>,
+        compactions_store: Arc<CompactionsStore>,
+        table_store: Arc<TableStore>,
+        options: Arc<CompactionWorkerOptions>,
+        worker_runtime: Handle,
+        rand: Arc<DbRand>,
+        stats: Arc<CompactionStats>,
+        recorder: MetricsRecorderHelper,
+        system_clock: Arc<dyn SystemClock>,
+        fp_registry: Arc<FailPointRegistry>,
+        merge_operator: Option<MergeOperatorType>,
+        concurrency_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+        #[cfg(feature = "compaction_filters")] compaction_filter_supplier: Option<
+            Arc<dyn CompactionFilterSupplier>,
+        >,
+    ) -> (
+        CompactionWorkerHandler,
+        async_channel::Receiver<WorkerMessage>,
+    ) {
         let (tx, rx) = async_channel::unbounded::<WorkerMessage>();
         let worker_id = rand.rng().gen_ulid(system_clock.as_ref()).to_string();
         info!(
@@ -268,7 +308,7 @@ impl CompactionWorkerHandler {
         );
 
         let worker_stats = WorkerStats::new(&recorder, &worker_id);
-        let executor = Arc::new(TokioCompactionExecutor::new(
+        let executor = Arc::new(TokioCompactionExecutor::new_with_semaphore(
             TokioCompactionExecutorOptions {
                 handle: worker_runtime.clone(),
                 options: options.clone(),
@@ -283,6 +323,7 @@ impl CompactionWorkerHandler {
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: compaction_filter_supplier.clone(),
             },
+            concurrency_semaphore,
         ));
 
         let handler = CompactionWorkerHandler::new(
