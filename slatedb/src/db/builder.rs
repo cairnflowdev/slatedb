@@ -124,17 +124,18 @@ use crate::cached_object_store::CachedObjectStore;
 use crate::clone::{SegmentFilterFn, SegmentProjectionFn};
 #[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::CompactionFilterSupplier;
-use crate::compaction_signals::CompactionSignals;
+use crate::compaction_signals::{CompactionSignals, EmbeddedCompactionState};
 use crate::compaction_worker::{
     CompactionWorker, CompactionWorkerHandler, WorkerMessage, COMPACTION_WORKER_TASK_NAME,
 };
 use crate::compactions_store::CompactionsStore;
-use crate::compactor::stats::CompactionStats;
+use crate::compactor::stats::{CompactionStats, WorkerStats};
 use crate::compactor::CompactorEventHandler;
 use crate::compactor::CompactorMessage;
 use crate::compactor::SizeTieredCompactionSchedulerSupplier;
 use crate::compactor::COMPACTOR_TASK_NAME;
 use crate::compactor::{CompactionSchedulerSupplier, Compactor};
+use crate::compactor_executor::{TokioCompactionExecutor, TokioCompactionExecutorOptions};
 use crate::config::DbReaderOptions;
 use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
@@ -162,7 +163,7 @@ use crate::retrying_object_store::RetryingObjectStore;
 use crate::tablestore::{TableStore, TableStoreKind};
 use crate::utils::ObjectStoreType;
 use crate::utils::SafeSender;
-use crate::utils::WatchableOnceCell;
+use crate::utils::{IdGenerator, WatchableOnceCell};
 use crate::wal;
 use crate::wal::slatedb::admin::SlateDbWalAdmin;
 use crate::wal::slatedb::store::WalTableStore;
@@ -851,6 +852,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             .as_ref()
             .map(|_| CompactionSignals::default());
 
+        let mut embedded_compaction_state: Option<Arc<EmbeddedCompactionState>> = None;
         if let Some(mut compactor_builder) = compactor_builder {
             compactor_builder.options.metric_level = compactor_builder
                 .options
@@ -887,6 +889,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                     compactions_store.clone(),
                 )
                 .await?;
+            embedded_compaction_state = compactor_handlers.embedded_state;
             let signals = compaction_signals
                 .clone()
                 .expect("signals exist when a compactor is configured");
@@ -957,6 +960,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                     compactions_store.clone(),
                     gc_object_store,
                 )
+                .with_embedded_compaction_state(embedded_compaction_state)
                 .with_db_status(inner.status_manager.subscribe());
             // Garbage collector only uses tickers, so pass in a dummy rx channel
             let (_, rx) = async_channel::unbounded();
@@ -1317,11 +1321,13 @@ pub(crate) struct CompactorHandlers {
     /// Receiver for the coordinator's messages.
     pub(crate) rx: async_channel::Receiver<CompactorMessage>,
     /// The embedded worker handler and its receiver, present when
-    /// [`CompactorOptions::worker`] is `Some`.
+    /// [`CompactorOptions::worker`] is `Some` and `embedded_fast_path` is `false`.
     pub(crate) worker: Option<(
         CompactionWorkerHandler,
         async_channel::Receiver<WorkerMessage>,
     )>,
+    /// Shared embedded fast-path state passed to the in-process `CompactedGcTask`.
+    pub(crate) embedded_state: Option<Arc<EmbeddedCompactionState>>,
 }
 
 /// Builder for creating new Compactor instances.
@@ -1623,6 +1629,42 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.expected_epoch,
         )
         .await?;
+        if options.embedded_fast_path {
+            if let Some(worker_options) = options.worker.clone() {
+                let (worker_tx, worker_rx) = async_channel::unbounded::<WorkerMessage>();
+                let worker_id = self
+                    .rand
+                    .rng()
+                    .gen_ulid(self.system_clock.as_ref())
+                    .to_string();
+                let worker_stats = WorkerStats::new(&recorder, &worker_id);
+                let executor = Arc::new(TokioCompactionExecutor::new_with_semaphore(
+                    TokioCompactionExecutorOptions {
+                        handle: self.compaction_runtime,
+                        options: Arc::new(worker_options),
+                        worker_tx,
+                        table_store,
+                        rand: self.rand,
+                        stats,
+                        worker_stats,
+                        clock: self.system_clock,
+                        manifest_store,
+                        merge_operator: self.merge_operator,
+                        #[cfg(feature = "compaction_filters")]
+                        compaction_filter_supplier: self.compaction_filter_supplier,
+                    },
+                    self.concurrency_semaphore,
+                ));
+                let (handler, embedded_state) =
+                    handler.with_embedded_fast_path(worker_id, executor, worker_rx);
+                return Ok(CompactorHandlers {
+                    handler,
+                    rx,
+                    worker: None,
+                    embedded_state: Some(embedded_state),
+                });
+            }
+        }
         let worker = options.worker.clone().map(|worker_options| {
             CompactionWorkerHandler::build_worker_handler_with_semaphore(
                 manifest_store,
@@ -1645,6 +1687,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             handler,
             rx,
             worker,
+            embedded_state: None,
         })
     }
 }

@@ -1383,6 +1383,23 @@ pub struct CompactorOptions {
     /// operations. Defaults to unbounded retries.
     #[serde(default)]
     pub object_store_max_retries: Option<u32>,
+
+    /// Execute scheduler-proposed compactions directly through the in-process
+    /// executor without writing intermediate states to `.compactions`.
+    ///
+    /// Requires `worker: Some(...)` and assumes no standalone remote compaction
+    /// workers run against this database. External `Admin::submit_compaction`
+    /// jobs continue to flow through `.compactions`. Defaults to `false`.
+    #[serde(default)]
+    pub embedded_fast_path: bool,
+
+    /// When [`Self::embedded_fast_path`] is enabled, spill an in-memory local
+    /// compaction into `.compactions` if it runs longer than this duration so
+    /// external `Admin::run_gc_once` sees its start watermark.
+    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_option_duration")]
+    #[serde(serialize_with = "serialize_option_duration")]
+    pub local_job_spill_after: Option<Duration>,
 }
 
 /// Default options for the compactor. Currently, only a
@@ -1405,6 +1422,8 @@ impl Default for CompactorOptions {
             checkpoint_lifetime: default_compactor_checkpoint_lifetime(),
             worker_heartbeat_timeout: Duration::from_secs(30),
             object_store_max_retries: None,
+            embedded_fast_path: false,
+            local_job_spill_after: None,
         }
     }
 }
@@ -1431,6 +1450,8 @@ impl std::fmt::Debug for CompactorOptions {
             .field("checkpoint_lifetime", &self.checkpoint_lifetime)
             .field("worker_heartbeat_timeout", &self.worker_heartbeat_timeout)
             .field("object_store_max_retries", &self.object_store_max_retries)
+            .field("embedded_fast_path", &self.embedded_fast_path)
+            .field("local_job_spill_after", &self.local_job_spill_after)
             .finish()
     }
 }

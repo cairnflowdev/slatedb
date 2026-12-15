@@ -36,5 +36,6 @@ been proposed upstream yet.
 | Skip `WriteBatch::keys()` allocation when no transactions are active and add `WriteBatch::delete_bytes` | Fast path in `TransactionManager::commit_write_batch` takes a read lock when `active_txns` is empty to advance `committed_seq` without cloning a `HashSet<Bytes>`; `delete_bytes` avoids copying an already-owned key. | fork only |
 | Add `CompactorBuilder::with_concurrency_semaphore` | Bounds total concurrent subcompactions across all range databases sharing one node so a single hot range can burst while many ranges compacting together stay within RAM limits. | fork only |
 | Probe local disk cache for compactor reads (`GetAction::Probe`) | Serves freshly flushed L0 SSTs from local disk cache during compaction without populating the cache on misses; validation retries still refetch from upstream (`DC2`). | fork only |
+| Embedded in-process compaction fast path (`CompactorOptions::embedded_fast_path`) | Keeps routine scheduler-proposed compactions in memory on the embedded coordinator+executor with zero `.compactions` PUT/GETs while keeping external `Admin::submit_compaction` jobs on `.compactions`; protects in-flight outputs from GC via `EmbeddedCompactionState` (compactor-epoch fence + local active watermark) and `local_job_spill_after`. | fork only |
 
 `git diff v0.18.1 <this branch>` lists the modified files.

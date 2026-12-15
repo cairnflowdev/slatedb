@@ -510,7 +510,7 @@ impl CompactionWorkerHandler {
         }
     }
 
-    fn build_job_args(
+    pub(crate) fn build_job_args(
         compaction: &Compaction,
         db_state: &ManifestCore,
         _worker_id: &str,

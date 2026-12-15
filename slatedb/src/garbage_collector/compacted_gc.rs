@@ -1,4 +1,5 @@
 use crate::{
+    compaction_signals::EmbeddedCompactionState,
     compactions_store::CompactionsStore,
     compactor_state::VersionedCompactions,
     compactor_state_protocols::CompactorStateReader,
@@ -25,6 +26,7 @@ pub(crate) struct CompactedGcTask {
     stats: Arc<GcStats>,
     compacted_options: GarbageCollectorDirectoryOptions,
     gc_filter: Option<Arc<dyn GcFilter>>,
+    embedded_state: Option<Arc<EmbeddedCompactionState>>,
 }
 
 impl std::fmt::Debug for CompactedGcTask {
@@ -51,7 +53,12 @@ impl CompactedGcTask {
             stats,
             compacted_options,
             gc_filter,
+            embedded_state: None,
         }
+    }
+
+    pub(super) fn set_embedded_state(&mut self, state: Arc<EmbeddedCompactionState>) {
+        self.embedded_state = Some(state);
     }
 
     fn compacted_sst_min_age(&self) -> chrono::Duration {
@@ -208,6 +215,14 @@ impl GcTask for CompactedGcTask {
         // manifest) and the compaction low watermark _after_ the SSTs are added to the manifest.
         // This would allow the GC to delete the latest compaction job output SST since they would
         // not be active, and would be older than the low watermark.
+        // Shield 2: sample in-process local compaction watermark and expected compactor
+        // epoch **before** reading the manifest/compactions view so a job that commits
+        // concurrently is either bounded by its watermark or visible in `active_ssts`.
+        let embedded_snapshot = self
+            .embedded_state
+            .as_ref()
+            .map(|s| (s.compactor_epoch(), s.active_watermark_dt()));
+
         let state_reader = CompactorStateReader::new(&self.manifest_store, &self.compactions_store);
         let view = state_reader.read_view().await?;
         let compactions = view.compactions;
@@ -215,7 +230,23 @@ impl GcTask for CompactedGcTask {
             id: manifest_id,
             manifest,
         } = view.manifest;
-        let compaction_low_watermark_dt = Self::compaction_low_watermark_dt(&compactions);
+
+        // Shield 3 (Zombie-GC fence): if another compactor has taken over this DB
+        // (`manifest.compactor_epoch != expected_epoch`), abort this GC pass immediately
+        // with zero deletes so we cannot delete uncommitted outputs of the new leader's
+        // in-memory compactions.
+        if let Some((expected_epoch, _)) = embedded_snapshot {
+            if manifest.compactor_epoch != expected_epoch {
+                log::info!(
+                    "skipping compacted SST GC pass after compactor epoch changed \
+                     [expected_epoch={}, manifest_epoch={}]",
+                    expected_epoch,
+                    manifest.compactor_epoch,
+                );
+                return Ok(());
+            }
+        }
+
         let active_ssts = self
             .list_active_l0_and_compacted_ssts(manifest_id, &manifest)
             .await?;
@@ -225,18 +256,50 @@ impl GcTask for CompactedGcTask {
         // been added to the manifest (we write the L0, _then_ add it to the manifest and write the
         // manifest to object storage).
         let newest_l0_dt = newest_l0_dt(&manifest);
-        // Take the minimum of the configured min age, the compaction low watermark, and the most
-        // recent SST in the manifest. This is the true upper-limit for SSTs that may be deleted.
-        let cutoff_dt = configured_min_age_dt
-            .min(compaction_low_watermark_dt)
-            .min(newest_l0_dt);
-        log::debug!(
-            "calculated compacted SST GC cutoff [cutoff_dt={:?}, configured_min_age_dt={:?}, compaction_low_watermark_dt={:?}, most_recent_sst_dt={:?}]",
-            cutoff_dt,
-            configured_min_age_dt,
-            compaction_low_watermark_dt,
-            newest_l0_dt,
-        );
+        // Shield 1: when paired with an embedded fast-path compactor, empty `.compactions`
+        // means no external compaction is active (not UNIX_EPOCH); bound by any active
+        // external compaction plus the sampled in-process local compaction watermark.
+        let cutoff_dt = if let Some((_, local_active_dt)) = embedded_snapshot {
+            let stored_active_dt = compactions.as_ref().and_then(|c| {
+                c.compactions
+                    .iter()
+                    .filter(|job| job.active())
+                    .map(|job| DateTime::<Utc>::from(job.id().datetime()))
+                    .min()
+            });
+            let mut cutoff = configured_min_age_dt.min(newest_l0_dt);
+            if let Some(dt) = stored_active_dt {
+                cutoff = cutoff.min(dt);
+            }
+            if let Some(dt) = local_active_dt {
+                cutoff = cutoff.min(dt);
+            }
+            log::debug!(
+                "calculated embedded compacted SST GC cutoff \
+                 [cutoff_dt={:?}, configured_min_age_dt={:?}, stored_active_dt={:?}, local_active_dt={:?}, most_recent_sst_dt={:?}]",
+                cutoff,
+                configured_min_age_dt,
+                stored_active_dt,
+                local_active_dt,
+                newest_l0_dt,
+            );
+            cutoff
+        } else {
+            let compaction_low_watermark_dt = Self::compaction_low_watermark_dt(&compactions);
+            // Take the minimum of the configured min age, the compaction low watermark, and the most
+            // recent SST in the manifest. This is the true upper-limit for SSTs that may be deleted.
+            let cutoff = configured_min_age_dt
+                .min(compaction_low_watermark_dt)
+                .min(newest_l0_dt);
+            log::debug!(
+                "calculated compacted SST GC cutoff [cutoff_dt={:?}, configured_min_age_dt={:?}, compaction_low_watermark_dt={:?}, most_recent_sst_dt={:?}]",
+                cutoff,
+                configured_min_age_dt,
+                compaction_low_watermark_dt,
+                newest_l0_dt,
+            );
+            cutoff
+        };
         let ssts_to_delete = self
             .table_store
             // List all SSTs in the table store
@@ -940,6 +1003,209 @@ mod tests {
         assert!(
             entry.cached_parts().await.unwrap().is_empty(),
             "sst should be evicted after delete"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_embedded_fast_path_gc_reclaims_old_ssts_and_respects_local_watermark() {
+        let main_store = Arc::new(InMemory::new());
+        let format = SsTableFormat::default();
+        let table_store = Arc::new(TableStore::new(
+            main_store.clone(),
+            format.clone(),
+            Path::from("/root"),
+            None,
+            TableStoreKind::GC,
+            BlockCachePolicy::default(),
+        ));
+        let manifest_store = Arc::new(ManifestStore::new(&Path::from("/root"), main_store.clone()));
+        let mut stored_manifest = StoredManifest::create_new_db(
+            manifest_store.clone(),
+            ManifestCore::new(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
+        let compactions_store = Arc::new(CompactionsStore::new(
+            &Path::from("/root"),
+            main_store.clone(),
+        ));
+        // Empty .compactions (no persisted entries — simulates DB that only ran local fast-path compactions).
+        StoredCompactions::create(
+            compactions_store.clone(),
+            stored_manifest.manifest().compactor_epoch,
+        )
+        .await
+        .unwrap();
+
+        let id_old = SsTableId::from(ulid::Ulid::from_parts(1_000, 0));
+        let id_inflight_out = SsTableId::from(ulid::Ulid::from_parts(5_000, 0));
+        let id_active = SsTableId::from(ulid::Ulid::from_parts(8_000, 0));
+        for id in [id_old, id_inflight_out] {
+            let sst = build_test_sst(&format, 1).await;
+            table_store
+                .write_sst(&id, &sst, Some(Bytes::new()))
+                .await
+                .unwrap();
+        }
+        let active_handle = table_store
+            .write_sst(
+                &id_active,
+                &build_test_sst(&format, 1).await,
+                Some(Bytes::new()),
+            )
+            .await
+            .unwrap();
+
+        let mut dirty = stored_manifest.prepare_dirty().unwrap();
+        dirty.value.compactor_epoch = 1;
+        Arc::make_mut(&mut dirty.value.core.tree)
+            .l0
+            .push_front(SsTableView::identity(active_handle));
+        stored_manifest.update(dirty).await.unwrap();
+
+        let embedded_state = Arc::new(EmbeddedCompactionState::new(1));
+        // Shield 2: an active local job at t=4_000 must protect `id_inflight_out` (t=5_000)
+        // while allowing `id_old` (t=1_000) to be reclaimed (Shield 1: no UNIX_EPOCH trap!).
+        embedded_state.set_active_watermark_ms(Some(4_000));
+
+        let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+        let mut task = CompactedGcTask::new(
+            manifest_store,
+            compactions_store,
+            table_store.clone(),
+            Arc::new(GcStats::new(&recorder)),
+            GarbageCollectorDirectoryOptions {
+                interval: None,
+                min_age: Duration::from_secs(0),
+                dry_run: false,
+            },
+            None,
+        );
+        task.set_embedded_state(Arc::clone(&embedded_state));
+
+        let now = DateTime::<Utc>::from_timestamp_millis(10_000).unwrap();
+        task.collect(now).await.unwrap();
+
+        let remaining: HashSet<SsTableId> = table_store
+            .list_compacted_ssts(..)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(
+            !remaining.contains(&id_old),
+            "Shield 1: old SST must be deleted even when .compactions is empty"
+        );
+        assert!(
+            remaining.contains(&id_inflight_out),
+            "Shield 2: in-flight local compaction output must be protected by local watermark"
+        );
+        assert!(remaining.contains(&id_active));
+
+        // Once the local job finishes and clears its watermark, an unreferenced SST can be reclaimed.
+        embedded_state.set_active_watermark_ms(None);
+        task.collect(now).await.unwrap();
+        let remaining_after: HashSet<SsTableId> = table_store
+            .list_compacted_ssts(..)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(
+            !remaining_after.contains(&id_inflight_out),
+            "unreferenced SST must be deleted once local watermark clears"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_embedded_fast_path_zombie_gc_aborts_on_compactor_epoch_mismatch() {
+        let main_store = Arc::new(InMemory::new());
+        let format = SsTableFormat::default();
+        let table_store = Arc::new(TableStore::new(
+            main_store.clone(),
+            format.clone(),
+            Path::from("/root"),
+            None,
+            TableStoreKind::GC,
+            BlockCachePolicy::default(),
+        ));
+        let manifest_store = Arc::new(ManifestStore::new(&Path::from("/root"), main_store.clone()));
+        let mut stored_manifest = StoredManifest::create_new_db(
+            manifest_store.clone(),
+            ManifestCore::new(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
+        let compactions_store = Arc::new(CompactionsStore::new(
+            &Path::from("/root"),
+            main_store.clone(),
+        ));
+        StoredCompactions::create(compactions_store.clone(), 2)
+            .await
+            .unwrap();
+
+        // Node B took over (compactor_epoch = 2) and wrote an uncommitted output SST
+        // during a local fast-path compaction that outlived `min_age`.
+        let node_b_uncommitted = SsTableId::from(ulid::Ulid::from_parts(2_000, 0));
+        let active_l0 = SsTableId::from(ulid::Ulid::from_parts(8_000, 0));
+        table_store
+            .write_sst(
+                &node_b_uncommitted,
+                &build_test_sst(&format, 1).await,
+                Some(Bytes::new()),
+            )
+            .await
+            .unwrap();
+        let active_handle = table_store
+            .write_sst(
+                &active_l0,
+                &build_test_sst(&format, 1).await,
+                Some(Bytes::new()),
+            )
+            .await
+            .unwrap();
+
+        let mut dirty = stored_manifest.prepare_dirty().unwrap();
+        dirty.value.compactor_epoch = 2;
+        Arc::make_mut(&mut dirty.value.core.tree)
+            .l0
+            .push_front(SsTableView::identity(active_handle));
+        stored_manifest.update(dirty).await.unwrap();
+
+        // Stale Node A GC still holds compactor_epoch = 1 and sees no local jobs of its own.
+        let stale_node_a_state = Arc::new(EmbeddedCompactionState::new(1));
+        let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+        let mut task = CompactedGcTask::new(
+            manifest_store,
+            compactions_store,
+            table_store.clone(),
+            Arc::new(GcStats::new(&recorder)),
+            GarbageCollectorDirectoryOptions {
+                interval: None,
+                min_age: Duration::from_secs(0),
+                dry_run: false,
+            },
+            None,
+        );
+        task.set_embedded_state(stale_node_a_state);
+
+        let now = DateTime::<Utc>::from_timestamp_millis(10_000).unwrap();
+        task.collect(now).await.unwrap();
+
+        let remaining: HashSet<SsTableId> = table_store
+            .list_compacted_ssts(..)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(
+            remaining.contains(&node_b_uncommitted),
+            "Shield 3 (Zombie-GC fence): stale Node A GC must delete 0 SSTs when compactor_epoch moved to 2"
         );
     }
 }

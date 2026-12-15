@@ -150,6 +150,7 @@ impl CompactorStateWriter {
         let dirty_manifest = manifest.prepare_dirty()?;
         let dirty_compactions = loop {
             let mut dirty_compactions = compactions.prepare_dirty()?;
+            let before = dirty_compactions.value.clone();
             // Reset unclaimed scheduled compactions back to submitted on restart.
             // Scheduled compactions have no worker yet, so they always reset.
             // Stale Running compactions are left alone here: reclaim_stale_workers
@@ -162,6 +163,9 @@ impl CompactorStateWriter {
                 }
             });
             dirty_compactions.value.retain_active_and_last_finished();
+            if dirty_compactions.value == before {
+                break dirty_compactions;
+            }
             match compactions.update(dirty_compactions.clone()).await {
                 Ok(()) => break dirty_compactions,
                 Err(err) if err.is_sequenced_write_conflict() => {

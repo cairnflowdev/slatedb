@@ -2035,7 +2035,7 @@ impl Db {
     /// wake-up.
     pub fn wake_compactor(&self) {
         if let Some(signals) = &self.compaction_signals {
-            signals.l0_flushed.raise();
+            signals.external_wake.raise();
         }
     }
 

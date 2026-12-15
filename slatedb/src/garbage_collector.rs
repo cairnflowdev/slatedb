@@ -13,6 +13,7 @@
 //! referenced by in-flight operations.
 
 use crate::checkpoint::Checkpoint;
+use crate::compaction_signals::EmbeddedCompactionState;
 use crate::compactions_store::CompactionsStore;
 use crate::config::GarbageCollectorOptions;
 pub use crate::db::builder::GarbageCollectorBuilder;
@@ -494,6 +495,16 @@ impl GarbageCollector {
     /// Lets the collector skip passes while the database of this process
     /// does not change. Has no effect unless
     /// [`GarbageCollectorOptions::idle_skip_max`] is set.
+    pub(crate) fn with_embedded_compaction_state(
+        mut self,
+        state: Option<Arc<EmbeddedCompactionState>>,
+    ) -> Self {
+        if let (Some(task), Some(state)) = (self.compacted_gc_task.as_mut(), state) {
+            task.set_embedded_state(state);
+        }
+        self
+    }
+
     pub(crate) fn with_db_status(
         mut self,
         status: tokio::sync::watch::Receiver<crate::db_status::DbStatus>,
