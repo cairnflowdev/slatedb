@@ -1761,6 +1761,15 @@ pub struct GarbageCollectorOptions {
     #[serde(default)]
     pub idle_skip_max: Option<Duration>,
 
+    /// Optional delay before the first background GC tick after startup.
+    ///
+    /// When `None` (the default), the first GC tick fires immediately at startup.
+    /// Setting this avoids a startup request burst when many databases open at once
+    /// and lets an idle database's first pass run after `min_age` so [`Self::idle_skip_max`]
+    /// can skip the second pass immediately.
+    #[serde(default)]
+    pub initial_delay: Option<Duration>,
+
     /// Garbage collection options for detaching a clone from its parent database(s).
     ///
     /// When a clone no longer references any of a parent's SSTs (in its current
@@ -1894,6 +1903,7 @@ impl Default for GarbageCollectorOptions {
             compactions_options: Some(GarbageCollectorDirectoryOptions::default()),
             detach_options: Some(GarbageCollectorScheduleOptions::default()),
             idle_skip_max: None,
+            initial_delay: None,
             metric_level: None,
             boundary_files_enabled: true,
             object_store_max_retries: None,

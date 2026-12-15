@@ -127,12 +127,17 @@ impl DetachGcTask {
             StoredManifest::load(parent_store, self.system_clock.clone()).await?;
         parent_manifest.delete_checkpoint(final_id).await
     }
-}
 
-impl GcTask for DetachGcTask {
-    async fn collect(&self, _utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
-        let mut stored_manifest =
-            StoredManifest::load(self.manifest_store.clone(), self.system_clock.clone()).await?;
+    /// Runs detach GC reusing an already-loaded `StoredManifest` from the
+    /// current cycle. When `external_dbs` is empty this returns immediately
+    /// with zero object-store requests.
+    pub(super) async fn collect_with_manifest(
+        &self,
+        mut stored_manifest: StoredManifest,
+    ) -> Result<(), SlateDBError> {
+        if stored_manifest.manifest().external_dbs.is_empty() {
+            return Ok(());
+        }
         let manifest_id = stored_manifest.id();
         let manifest_snapshot = stored_manifest.manifest().clone();
 
@@ -199,6 +204,14 @@ impl GcTask for DetachGcTask {
         }
 
         Ok(())
+    }
+}
+
+impl GcTask for DetachGcTask {
+    async fn collect(&self, _utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
+        let stored_manifest =
+            StoredManifest::load(self.manifest_store.clone(), self.system_clock.clone()).await?;
+        self.collect_with_manifest(stored_manifest).await
     }
 
     fn resource(&self) -> &str {

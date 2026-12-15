@@ -1148,6 +1148,7 @@ pub struct GarbageCollectorBuilder<P: Into<Path>> {
     metrics_recorder: Arc<dyn MetricsRecorder>,
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
+    boundary_trust_window: Option<Duration>,
 }
 
 impl<P: Into<Path>> GarbageCollectorBuilder<P> {
@@ -1162,6 +1163,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             system_clock: Arc::new(DefaultSystemClock::default()),
             rand: Arc::new(DbRand::default()),
+            boundary_trust_window: None,
         }
     }
 
@@ -1177,6 +1179,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             metrics_recorder: self.metrics_recorder,
             system_clock: self.system_clock,
             rand: self.rand,
+            boundary_trust_window: self.boundary_trust_window,
         }
     }
 
@@ -1221,6 +1224,13 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
 
     pub fn with_wal_gc(mut self, wal_gc: Arc<dyn WalGc>) -> Self {
         self.wal_gc = Some(wal_gc);
+        self
+    }
+
+    /// Sets the boundary trust window for manifest and compactions reads (see
+    /// [`DbBuilder::with_boundary_trust_window`]).
+    pub fn with_boundary_trust_window(mut self, window: Duration) -> Self {
+        self.boundary_trust_window = Some(window);
         self
     }
 
@@ -1278,13 +1288,18 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
                 self.options.object_store_max_retries,
             )
         });
-        let manifest_store = Arc::new(ManifestStore::new(
+        let boundary_trust = self
+            .boundary_trust_window
+            .map(|w| (w, self.system_clock.clone()));
+        let manifest_store = Arc::new(ManifestStore::new_with_boundary_trust(
             &path,
             retrying_main_object_store.clone(),
+            boundary_trust.clone(),
         ));
-        let compactions_store = Arc::new(CompactionsStore::new(
+        let compactions_store = Arc::new(CompactionsStore::new_with_boundary_trust(
             &path,
             retrying_main_object_store.clone(),
+            boundary_trust,
         ));
         let table_store = Arc::new(TableStore::new(
             retrying_main_object_store.clone(),

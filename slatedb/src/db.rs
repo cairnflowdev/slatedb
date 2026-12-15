@@ -9166,6 +9166,7 @@ mod tests {
         // the manifest is still not updated.
         let gc_options = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             wal_options: Some(GarbageCollectorDirectoryOptions {
                 interval: None,
                 min_age: Duration::from_millis(0),

@@ -74,6 +74,7 @@ trait GcTask {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum GcMessage {
+    Cycle,
     Wal,
     WalFence,
     Compacted,
@@ -126,6 +127,13 @@ struct IdleSkip {
     /// The largest `min_age` of the enabled tasks. A pass that ran less than
     /// this after a change could not delete the youngest garbage yet.
     settle: Duration,
+    /// Manifest id and timestamp observed when the database opened. When a
+    /// database stays completely idle since open and its first pass runs at
+    /// least `settle` after `opened_at` (e.g. via `initial_delay`), that first
+    /// pass already clears all pre-open garbage older than `min_age`, so Pass 2
+    /// can be skipped without waiting for another full interval.
+    open_manifest_id: u64,
+    opened_at: DateTime<Utc>,
     last: HashMap<GcMessage, PassMark>,
 }
 
@@ -171,6 +179,7 @@ impl IdleSkip {
         }
         let changed_at = match self.last.get(&task) {
             Some(mark) if mark.manifest_id == manifest_id => mark.changed_at,
+            None if manifest_id == self.open_manifest_id => self.opened_at,
             _ => now,
         };
         self.last.insert(
@@ -189,46 +198,75 @@ impl IdleSkip {
 #[async_trait]
 impl MessageHandler<GcMessage> for GarbageCollector {
     fn tickers(&mut self) -> Vec<MessageTickerDef<GcMessage>> {
-        let mut tickers: Vec<MessageTickerDef<GcMessage>> = Vec::new();
+        let mut scheduled: Vec<(Duration, Box<crate::dispatcher::MessageFactory<GcMessage>>)> =
+            Vec::new();
 
         if let Some(opts) = self.options.manifest_options {
-            tickers.push(MessageTickerDef::new(
+            scheduled.push((
                 opts.interval.unwrap_or(DEFAULT_INTERVAL),
                 Box::new(|| GcMessage::Manifest),
             ));
         }
         if let Some(opts) = self.options.wal_options {
-            tickers.push(MessageTickerDef::new(
+            scheduled.push((
                 opts.interval.unwrap_or(DEFAULT_INTERVAL),
                 Box::new(|| GcMessage::Wal),
             ));
         }
         if let Some(opts) = self.options.wal_fence_options {
-            tickers.push(MessageTickerDef::new(
+            scheduled.push((
                 opts.interval.unwrap_or(DEFAULT_INTERVAL),
                 Box::new(|| GcMessage::WalFence),
             ));
         }
         if let Some(opts) = self.options.compacted_options {
-            tickers.push(MessageTickerDef::new(
+            scheduled.push((
                 opts.interval.unwrap_or(DEFAULT_INTERVAL),
                 Box::new(|| GcMessage::Compacted),
             ));
         }
         if let Some(opts) = self.options.compactions_options {
-            tickers.push(MessageTickerDef::new(
+            scheduled.push((
                 opts.interval.unwrap_or(DEFAULT_INTERVAL),
                 Box::new(|| GcMessage::Compactions),
             ));
         }
         if let Some(opts) = self.options.detach_options {
-            tickers.push(MessageTickerDef::new(
+            scheduled.push((
                 opts.interval.unwrap_or(DEFAULT_INTERVAL),
                 Box::new(|| GcMessage::Detach),
             ));
         }
 
-        tickers
+        let attach_delay = |mut def: MessageTickerDef<GcMessage>| {
+            if let Some(delay) = self.options.initial_delay {
+                def = def.with_initial_delay(delay);
+            }
+            def
+        };
+
+        // When every enabled task shares the same cadence (the common case),
+        // coalesce them into a single `GcMessage::Cycle` ticker so expired
+        // checkpoint cleanup and the latest manifest read happen once per cycle
+        // instead of once per task.
+        if let Some((first_interval, _)) = scheduled.first() {
+            let common_interval = *first_interval;
+            if scheduled.len() > 1
+                && scheduled
+                    .iter()
+                    .all(|(interval, _)| *interval == common_interval)
+            {
+                return vec![attach_delay(MessageTickerDef::new(
+                    common_interval,
+                    Box::new(|| GcMessage::Cycle),
+                ))];
+            }
+        }
+
+        scheduled
+            .into_iter()
+            .map(|(interval, factory)| attach_delay(MessageTickerDef::new(interval, factory)))
+            .collect()
     }
 
     async fn handle(&mut self, message: GcMessage) -> Result<(), SlateDBError> {
@@ -242,6 +280,9 @@ impl MessageHandler<GcMessage> for GarbageCollector {
             }
         }
         match message {
+            GcMessage::Cycle => {
+                self.run_gc_cycle().await;
+            }
             GcMessage::Manifest => {
                 let task = self
                     .manifest_gc_task
@@ -470,26 +511,86 @@ impl GarbageCollector {
     /// - Manifest garbage collection
     /// - Detach clone from parent garbage
     pub async fn run_gc_once(&self) {
+        self.run_gc_cycle().await;
+        self.stats.gc_count.increment(1);
+    }
+
+    /// Runs all configured GC tasks in one cycle, sharing a single expired-checkpoint
+    /// sweep and latest manifest read across WAL and detach tasks.
+    async fn run_gc_cycle(&self) {
+        let stored_manifest = match self.remove_expired_checkpoints().await {
+            Ok(m) => m,
+            Err(e) => {
+                error!(
+                    "error removing expired checkpoints [resource=cycle, error={:?}]",
+                    e,
+                );
+                return;
+            }
+        };
+        let manifest_id = stored_manifest.id();
+        let manifest_snapshot = stored_manifest.manifest().clone();
+
         if let Some(task) = &self.manifest_gc_task {
-            self.run_gc_task(task).await;
+            if let Err(e) = task.collect(self.system_clock.now()).await {
+                error!(
+                    "error collecting garbage [resource={}, error={:?}]",
+                    task.resource(),
+                    e,
+                );
+            }
         }
         if let Some(task) = &self.wal_gc_task {
-            self.run_gc_task(task).await;
+            if let Err(e) = task
+                .collect_with_manifest(manifest_id, &manifest_snapshot)
+                .await
+            {
+                error!(
+                    "error collecting garbage [resource={}, error={:?}]",
+                    task.resource(),
+                    e,
+                );
+            }
         }
         if let Some(task) = &self.wal_fence_gc_task {
-            self.run_gc_task(task).await;
+            if let Err(e) = task
+                .collect_with_manifest(manifest_id, &manifest_snapshot)
+                .await
+            {
+                error!(
+                    "error collecting garbage [resource={}, error={:?}]",
+                    task.resource(),
+                    e,
+                );
+            }
         }
         if let Some(task) = &self.compacted_gc_task {
-            self.run_gc_task(task).await;
+            if let Err(e) = task.collect(self.system_clock.now()).await {
+                error!(
+                    "error collecting garbage [resource={}, error={:?}]",
+                    task.resource(),
+                    e,
+                );
+            }
         }
         if let Some(task) = &self.compactions_gc_task {
-            self.run_gc_task(task).await;
+            if let Err(e) = task.collect(self.system_clock.now()).await {
+                error!(
+                    "error collecting garbage [resource={}, error={:?}]",
+                    task.resource(),
+                    e,
+                );
+            }
         }
         if let Some(task) = &self.detach_gc_task {
-            self.run_gc_task(task).await;
+            if let Err(e) = task.collect_with_manifest(stored_manifest).await {
+                error!(
+                    "error collecting garbage [resource={}, error={:?}]",
+                    task.resource(),
+                    e,
+                );
+            }
         }
-
-        self.stats.gc_count.increment(1);
     }
 
     /// Lets the collector skip passes while the database of this process
@@ -524,10 +625,14 @@ impl GarbageCollector {
             .map(|o| o.min_age)
             .max()
             .unwrap_or(Duration::ZERO);
+            let open_manifest_id = status.borrow().current_manifest.id;
+            let opened_at = self.system_clock.now();
             self.idle_skip = Some(IdleSkip {
                 status,
                 max_skip,
                 settle,
+                open_manifest_id,
+                opened_at,
                 last: HashMap::new(),
             });
         }
@@ -551,14 +656,15 @@ impl GarbageCollector {
         }
     }
 
-    async fn remove_expired_checkpoints(&self) -> Result<(), SlateDBError> {
+    async fn remove_expired_checkpoints(&self) -> Result<StoredManifest, SlateDBError> {
         let mut stored_manifest =
             StoredManifest::load(Arc::clone(&self.manifest_store), self.system_clock.clone())
                 .await?;
 
         stored_manifest
             .maybe_apply_update(|manifest| self.filter_expired_checkpoints(manifest))
-            .await
+            .await?;
+        Ok(stored_manifest)
     }
 
     fn filter_expired_checkpoints(
@@ -1321,6 +1427,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
@@ -1393,6 +1500,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: None,
             wal_fence_options: Some(GarbageCollectorDirectoryOptions {
@@ -1464,6 +1572,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: None,
             wal_fence_options: Some(GarbageCollectorDirectoryOptions {
@@ -1544,6 +1653,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
@@ -2023,6 +2133,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
                 interval: None,
@@ -2104,6 +2215,7 @@ mod tests {
         let recorder = MetricsRecorderHelper::noop();
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
                 interval: None,
@@ -2184,6 +2296,7 @@ mod tests {
         let recorder = MetricsRecorderHelper::noop();
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
@@ -2238,6 +2351,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
@@ -2292,6 +2406,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
                 interval: Some(Duration::from_secs(1)),
@@ -2642,6 +2757,7 @@ mod tests {
         };
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: Some(options),
             wal_options: Some(options),
             wal_fence_options: Some(options),
@@ -2742,6 +2858,7 @@ mod tests {
 
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: None,
             wal_options: Some(GarbageCollectorDirectoryOptions {
                 min_age: Duration::from_secs(3600),
@@ -2881,6 +2998,7 @@ mod tests {
         };
         let gc_opts = GarbageCollectorOptions {
             idle_skip_max: None,
+            initial_delay: None,
             manifest_options: Some(dry_run_options),
             wal_options: Some(dry_run_options),
             wal_fence_options: Some(dry_run_options),
@@ -3064,6 +3182,65 @@ mod idle_skip_tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn should_respect_initial_delay_and_skip_pass_two_when_untouched() {
+        use crate::config::GarbageCollectorScheduleOptions;
+        let dir = Some(GarbageCollectorDirectoryOptions {
+            interval: Some(Duration::from_millis(200)),
+            min_age: Duration::from_millis(150),
+            dry_run: false,
+        });
+        let settings = Settings {
+            flush_interval: None,
+            manifest_poll_interval: Duration::from_secs(3600),
+            compactor_options: None,
+            garbage_collector_options: Some(GarbageCollectorOptions {
+                manifest_options: dir,
+                wal_options: dir,
+                wal_fence_options: None,
+                compacted_options: dir,
+                compactions_options: dir,
+                detach_options: Some(GarbageCollectorScheduleOptions {
+                    interval: Some(Duration::from_millis(200)),
+                }),
+                idle_skip_max: Some(Duration::from_secs(3600)),
+                initial_delay: Some(Duration::from_millis(300)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let store = CountingObjectStore::new();
+        let db = open(store.clone(), settings).await;
+        // Let the writer's own t=0 manifest poll finish before sampling.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let after_open = store.requests();
+
+        // Before initial_delay (300ms) elapses, GC must issue zero requests.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            store.requests() - after_open,
+            0,
+            "GC fired before initial_delay elapsed"
+        );
+
+        // Wait for Pass 1 to fire (at ~300ms) and complete.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after_pass_1 = store.requests();
+        assert!(
+            after_pass_1 > after_open,
+            "Pass 1 did not run after initial_delay"
+        );
+
+        // Pass 1 ran at >= min_age on an untouched DB, so subsequent ticks must be skipped.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            store.requests() - after_pass_1,
+            0,
+            "Pass 2 was not skipped on an untouched idle database"
+        );
         db.close().await.unwrap();
     }
 }
