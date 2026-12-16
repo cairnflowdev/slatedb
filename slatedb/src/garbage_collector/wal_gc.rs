@@ -69,6 +69,25 @@ impl WalGcTask {
             })
             .collect()
     }
+    /// Runs WAL garbage collection using an already-loaded latest manifest
+    /// snapshot, avoiding a redundant `read_latest_manifest` within a unified
+    /// GC cycle.
+    pub(super) async fn collect_with_manifest(
+        &self,
+        manifest_id: u64,
+        manifest: &Manifest,
+    ) -> Result<(), SlateDBError> {
+        let active_manifests = self
+            .manifest_store
+            .read_referenced_manifests(manifest_id, manifest)
+            .await?;
+        let referenced_ranges = Self::referenced_wal_ranges(manifest_id, &active_manifests);
+
+        self.wal_gc
+            .collect(referenced_ranges, self.min_age, self.dry_run)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 impl GcTask for WalGcTask {
@@ -76,16 +95,8 @@ impl GcTask for WalGcTask {
     /// delegate collection to the configured WAL implementation.
     async fn collect(&self, _utc_now: DateTime<Utc>) -> Result<(), SlateDBError> {
         let latest_manifest = self.manifest_store.read_latest_manifest().await?;
-        let active_manifests = self
-            .manifest_store
-            .read_referenced_manifests(latest_manifest.id, &latest_manifest.manifest)
-            .await?;
-        let referenced_ranges = Self::referenced_wal_ranges(latest_manifest.id, &active_manifests);
-
-        self.wal_gc
-            .collect(referenced_ranges, self.min_age, self.dry_run)
+        self.collect_with_manifest(latest_manifest.id, &latest_manifest.manifest)
             .await
-            .map_err(Into::into)
     }
 
     fn resource(&self) -> &str {

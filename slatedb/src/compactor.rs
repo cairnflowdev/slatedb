@@ -54,6 +54,7 @@
 //! represents a description (Spec), a durable decision (Compaction), or a running
 //! attempt (JobSpec).
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -72,10 +73,12 @@ use ulid::Ulid;
 use crate::block_cache_policy::BlockCachePolicy;
 #[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::CompactionFilterSupplier;
-use crate::compaction_signals::CompactionSignals;
-use crate::compaction_worker::CompactionWorkerHandler;
+use crate::compaction_signals::{CompactionSignals, EmbeddedCompactionState};
+use crate::compaction_worker::{CompactionWorkerHandler, WorkerMessage};
 use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::CompactionStats;
+use crate::compactor_executor::CompactionExecutor;
+use crate::compactor_state::{VersionedCompactions, WorkerSpec};
 use crate::compactor_state_protocols::CompactorStateWriter;
 use crate::config::CompactorOptions;
 use crate::db_state::{SortedRun, SsTableId, SsTableView};
@@ -290,9 +293,62 @@ pub(crate) enum CompactorMessage {
     /// refreshes the manifest and schedules compactions, like `PollManifest`.
     /// See [`crate::compaction_signals`].
     L0Flushed,
+    /// Explicit external wake (`Db::wake_compactor`), e.g. after `Admin::submit_compaction`.
+    ExternalWake,
     /// The worker in this process wrote a `Compacted` result. The handler
     /// commits it, like `CommitCompacted`. See [`crate::compaction_signals`].
     CompactionFinished,
+    /// Completion or progress message from the in-process executor in
+    /// [`CompactorOptions::embedded_fast_path`] mode.
+    Executor(WorkerMessage),
+    /// Periodic check to spill long-running in-memory local compactions into
+    /// `.compactions` for external GC visibility (Shield 4).
+    SpillLocalJobs,
+}
+
+struct WorkerMessageNotifier {
+    rx: async_channel::Receiver<WorkerMessage>,
+}
+
+#[async_trait]
+impl Notifier<CompactorMessage> for WorkerMessageNotifier {
+    async fn notify(&mut self) -> CompactorMessage {
+        match self.rx.recv().await {
+            Ok(msg) => CompactorMessage::Executor(msg),
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+struct LocalJob {
+    compaction: Compaction,
+    started_at: chrono::DateTime<chrono::Utc>,
+    spilled: bool,
+}
+
+/// Maximum consecutive fast retries (on 10s `LogStats` ticks) after a transient
+/// external compaction failure before falling back to `PollManifest`/`ExternalWake`.
+const MAX_EMBEDDED_EXTERNAL_RETRIES: u8 = 3;
+
+struct EmbeddedFastPath {
+    worker_id: String,
+    executor: Arc<dyn CompactionExecutor + Send + Sync>,
+    worker_rx: Option<async_channel::Receiver<WorkerMessage>>,
+    state: Arc<EmbeddedCompactionState>,
+    local_jobs: BTreeMap<Ulid, LocalJob>,
+    external_running: HashSet<Ulid>,
+    /// Set when an external compaction job fails transiently and is returned to
+    /// `Scheduled`, so the next 10s `LogStats` tick retries it without waiting for
+    /// a long `PollManifest` interval (bounded by [`MAX_EMBEDDED_EXTERNAL_RETRIES`]).
+    external_retry_pending: bool,
+    external_retry_count: u8,
+}
+
+impl EmbeddedFastPath {
+    fn sync_watermark(&self) {
+        let min_ms = self.local_jobs.keys().map(Ulid::timestamp_ms).min();
+        self.state.set_active_watermark_ms(min_ms);
+    }
 }
 
 /// The compactor is responsible for taking groups of sorted runs (this doc uses the term
@@ -615,12 +671,15 @@ pub(crate) struct CompactorEventHandler {
     /// Signals shared with a writer and a worker in the same process. `None`
     /// when the coordinator runs alone. See [`crate::compaction_signals`].
     signals: Option<CompactionSignals>,
+    /// In-process executor state when [`CompactorOptions::embedded_fast_path`]
+    /// is enabled.
+    embedded: Option<EmbeddedFastPath>,
 }
 
 #[async_trait]
 impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     fn tickers(&mut self) -> Vec<MessageTickerDef<CompactorMessage>> {
-        vec![
+        let mut tickers = vec![
             MessageTickerDef::new(
                 self.options.poll_interval,
                 Box::new(|| CompactorMessage::PollManifest),
@@ -629,31 +688,87 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
                 Duration::from_secs(10),
                 Box::new(|| CompactorMessage::LogStats),
             ),
-            MessageTickerDef::new(
+        ];
+        if self.embedded.is_none() {
+            tickers.push(MessageTickerDef::new(
                 self.options.commit_compacted_interval,
                 Box::new(|| CompactorMessage::CommitCompacted),
-            ),
-        ]
+            ));
+        } else if let Some(spill_after) = self.options.local_job_spill_after {
+            let interval = (spill_after / 2).max(Duration::from_secs(1));
+            tickers.push(MessageTickerDef::new(
+                interval,
+                Box::new(|| CompactorMessage::SpillLocalJobs),
+            ));
+        }
+        tickers
     }
 
     fn notifiers(&mut self) -> Vec<Box<dyn Notifier<CompactorMessage>>> {
-        match &self.signals {
-            Some(signals) => vec![
-                signals.l0_flushed.notifier(|| CompactorMessage::L0Flushed),
+        let mut out: Vec<Box<dyn Notifier<CompactorMessage>>> = Vec::new();
+        if let Some(signals) = &self.signals {
+            out.push(signals.l0_flushed.notifier(|| CompactorMessage::L0Flushed));
+            out.push(
                 signals
-                    .compaction_finished
-                    .notifier(|| CompactorMessage::CompactionFinished),
-            ],
-            None => vec![],
+                    .external_wake
+                    .notifier(|| CompactorMessage::ExternalWake),
+            );
+            if self.embedded.is_none() {
+                out.push(
+                    signals
+                        .compaction_finished
+                        .notifier(|| CompactorMessage::CompactionFinished),
+                );
+            }
         }
+        if let Some(rx) = self
+            .embedded
+            .as_mut()
+            .and_then(|embedded| embedded.worker_rx.take())
+        {
+            out.push(Box::new(WorkerMessageNotifier { rx }));
+        }
+        out
     }
 
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
         match message {
-            CompactorMessage::LogStats => self.handle_log_ticker(),
-            CompactorMessage::PollManifest | CompactorMessage::L0Flushed => {
+            CompactorMessage::LogStats => {
+                self.handle_log_ticker();
+                let retry_external = self
+                    .embedded
+                    .as_mut()
+                    .is_some_and(|e| std::mem::take(&mut e.external_retry_pending));
+                if retry_external {
+                    if let Err(e) = self.maybe_validate_submitted_compactions().await {
+                        error!(
+                            "fast retry of scheduled external compaction failed on LogStats tick \
+                             (keeping compactor alive) [error={:?}]",
+                            e
+                        );
+                    }
+                }
+            }
+            CompactorMessage::L0Flushed => {
+                if self.embedded.is_some() {
+                    // Fast path: the local writer just flushed L0 SSTs; only reload the
+                    // manifest (zero `.compactions` LIST/GETs) and schedule locally.
+                    self.state_writer.load_manifest().await?;
+                    self.maybe_schedule_compactions().await?;
+                    self.maybe_validate_submitted_compactions().await?;
+                } else {
+                    self.handle_ticker().await?;
+                }
+            }
+            CompactorMessage::PollManifest | CompactorMessage::ExternalWake => {
+                if let Some(embedded) = self.embedded.as_mut() {
+                    embedded.external_retry_count = 0;
+                    embedded.external_retry_pending = false;
+                }
                 self.handle_ticker().await?
             }
+            CompactorMessage::Executor(msg) => self.handle_executor_message(msg).await?,
+            CompactorMessage::SpillLocalJobs => self.spill_long_running_local_jobs().await?,
             CompactorMessage::CommitCompacted | CompactorMessage::CompactionFinished => {
                 // A remote worker can only produce a new Compacted result for a
                 // job the coordinator already tracks as active. When there are no
@@ -690,6 +805,44 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
         mut _messages: BoxStream<'async_trait, CompactorMessage>,
         _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
+        if let Some(embedded) = self.embedded.as_mut() {
+            embedded.executor.stop();
+            let spilled_local: Vec<Ulid> = std::mem::take(&mut embedded.local_jobs)
+                .into_iter()
+                .filter_map(|(id, job)| job.spilled.then_some(id))
+                .collect();
+            embedded.sync_watermark();
+            let external: Vec<Ulid> = embedded.external_running.drain().collect();
+            embedded.external_retry_pending = false;
+            embedded.external_retry_count = 0;
+            let mut dirty = false;
+            for id in spilled_local {
+                self.state_mut().update_compaction(&id, |c| {
+                    if c.running() {
+                        c.set_status(CompactionStatus::Failed);
+                        c.set_worker(None);
+                        dirty = true;
+                    }
+                });
+            }
+            for id in external {
+                self.state_mut().update_compaction(&id, |c| {
+                    if c.running() {
+                        c.set_status(CompactionStatus::Scheduled);
+                        c.set_worker(None);
+                        dirty = true;
+                    }
+                });
+            }
+            if dirty {
+                if let Err(e) = self.state_writer.write_compactions_safely().await {
+                    error!(
+                        "failed to release embedded compaction claims on shutdown [error={:?}]",
+                        e
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -729,7 +882,29 @@ impl CompactorEventHandler {
             worker_heartbeat_gauges: HashMap::new(),
             last_incremental_commit: None,
             signals: None,
+            embedded: None,
         })
+    }
+
+    pub(crate) fn with_embedded_fast_path(
+        mut self,
+        worker_id: String,
+        executor: Arc<dyn CompactionExecutor + Send + Sync>,
+        worker_rx: async_channel::Receiver<WorkerMessage>,
+    ) -> (Self, Arc<EmbeddedCompactionState>) {
+        let compactor_epoch = self.state().manifest().value.compactor_epoch;
+        let state = Arc::new(EmbeddedCompactionState::new(compactor_epoch));
+        self.embedded = Some(EmbeddedFastPath {
+            worker_id,
+            executor,
+            worker_rx: Some(worker_rx),
+            state: Arc::clone(&state),
+            local_jobs: BTreeMap::new(),
+            external_running: HashSet::new(),
+            external_retry_pending: false,
+            external_retry_count: 0,
+        });
+        (self, state)
     }
 
     /// Connects the handler to a writer and a worker in the same process. The
@@ -905,9 +1080,23 @@ impl CompactorEventHandler {
         let stale: Vec<(Ulid, Option<String>)> = self
             .state()
             .compactions_with_status(&[CompactionStatus::Running])
-            .filter(|c| match c.worker() {
-                Some(w) => now_ms.saturating_sub(w.last_heartbeat_ms) > timeout_ms,
-                None => true,
+            .filter(|c| {
+                // Jobs actively running inside this process's embedded executor never
+                // write periodic `.compactions` heartbeats; never reclaim our own live
+                // tasks (doing so would re-dispatch the same job id and panic the executor).
+                if let Some(embedded) = self.embedded.as_ref() {
+                    if embedded.local_jobs.contains_key(&c.id())
+                        || embedded.external_running.contains(&c.id())
+                        || c.worker()
+                            .is_some_and(|w| w.worker_id == embedded.worker_id)
+                    {
+                        return false;
+                    }
+                }
+                match c.worker() {
+                    Some(w) => now_ms.saturating_sub(w.last_heartbeat_ms) > timeout_ms,
+                    None => true,
+                }
             })
             .map(|c| (c.id(), c.worker().map(|w| w.worker_id.clone())))
             .collect();
@@ -957,8 +1146,9 @@ impl CompactorEventHandler {
                 .find(|c| c.id() == *id)
                 .and_then(|c| c.spec().destination());
             let claimed = destination.is_some_and(|dst| {
-                self.state()
-                    .destination_claimed(dst, |other| other == *id || pending.contains(&other))
+                self.destination_claimed_anywhere(dst, |other| {
+                    other == *id || pending.contains(&other)
+                })
             });
             let status = if claimed {
                 info!(
@@ -994,7 +1184,7 @@ impl CompactorEventHandler {
     fn update_distributed_compaction_metrics(&mut self) {
         use crate::compactor::stats::{WORKER_ID_LABEL, WORKER_LAST_HEARTBEAT_MS};
 
-        let claimed: Vec<(Ulid, crate::compactor_state::WorkerSpec)> = self
+        let claimed: Vec<(Ulid, WorkerSpec)> = self
             .state()
             .compactions_with_status(&[CompactionStatus::Running, CompactionStatus::Compacted])
             .filter_map(|c| c.worker().cloned().map(|w| (c.id(), w)))
@@ -1414,7 +1604,18 @@ impl CompactorEventHandler {
             let active_l0_in_same_segment = self
                 .state()
                 .compactions_with_status(&[CompactionStatus::Scheduled, CompactionStatus::Running])
-                .any(|c| c.spec().has_l0_sources() && c.spec().segment() == target_segment);
+                .any(|c| {
+                    c.id() != compaction.id()
+                        && c.spec().has_l0_sources()
+                        && c.spec().segment() == target_segment
+                })
+                || self.embedded.as_ref().is_some_and(|e| {
+                    e.local_jobs.values().any(|j| {
+                        j.compaction.id() != compaction.id()
+                            && j.compaction.spec().has_l0_sources()
+                            && j.compaction.spec().segment() == target_segment
+                    })
+                });
             if active_l0_in_same_segment {
                 warn!(
                     "rejected compaction: parallel L0 compaction already active in segment {:?}",
@@ -1424,8 +1625,9 @@ impl CompactorEventHandler {
             }
         }
 
+        let view = self.effective_state_view();
         self.scheduler
-            .validate(&self.state().into(), spec)
+            .validate(&view, spec)
             .map_err(|_e| SlateDBError::InvalidCompaction)
     }
 
@@ -1516,6 +1718,42 @@ impl CompactorEventHandler {
     /// while jobs run: restart leaves `Running` entries alone, and
     /// `reclaim_stale_workers` only reclaims the ones whose worker stopped
     /// heartbeating. A scheduling tick must not panic on that state.
+    fn effective_state_view(&self) -> CompactorStateView {
+        let Some(embedded) = self.embedded.as_ref() else {
+            return self.state().into();
+        };
+        if embedded.local_jobs.is_empty() {
+            return self.state().into();
+        }
+        let mut compactions = self.state().compactions().value.clone();
+        for job in embedded.local_jobs.values() {
+            if !job.spilled {
+                compactions.insert(job.compaction.clone());
+            }
+        }
+        CompactorStateView {
+            compactions: Some(VersionedCompactions::from_compactions(
+                self.state().compactions().id.into(),
+                compactions,
+            )),
+            manifest: crate::manifest::VersionedManifest::from_manifest(
+                self.state().manifest().id.into(),
+                self.state().manifest().value.clone(),
+            ),
+        }
+    }
+
+    fn destination_claimed_anywhere(&self, dst: u32, skip: impl Fn(Ulid) -> bool) -> bool {
+        if self.state().destination_claimed(dst, &skip) {
+            return true;
+        }
+        self.embedded.as_ref().is_some_and(|e| {
+            e.local_jobs
+                .values()
+                .any(|j| !skip(j.compaction.id()) && j.compaction.spec().destination() == Some(dst))
+        })
+    }
+
     async fn maybe_schedule_compactions(&mut self) -> Result<(), SlateDBError> {
         let running_compaction_count = self.running_compaction_count();
         let available_capacity = self
@@ -1532,7 +1770,84 @@ impl CompactorEventHandler {
             return Ok(());
         }
 
-        let mut specs = self.scheduler.propose(&self.state().into());
+        let view = self.effective_state_view();
+        let mut specs = self.scheduler.propose(&view);
+
+        if self.embedded.is_some() {
+            for spec in specs.drain(..available_capacity.min(specs.len())) {
+                // Drain specs and trivial moves still go through the persisted path.
+                let trivial_move = self.options.enable_trivial_move
+                    && !spec.is_drain()
+                    && Compaction::new(Ulid::nil(), spec.clone())
+                        .trivial_move_output(self.state().db_state())
+                        .is_some();
+                if spec.is_drain() || trivial_move {
+                    let compaction_id = self.rand.rng().gen_ulid(self.system_clock.as_ref());
+                    self.state_mut()
+                        .add_compaction(Compaction::new(compaction_id, spec))?;
+                    self.state_writer.write_compactions_safely().await?;
+                    continue;
+                }
+
+                let compaction_id = self.rand.rng().gen_ulid(self.system_clock.as_ref());
+                let compaction = Compaction::new(compaction_id, spec);
+                if let Err(e) = self.validate_compaction(&compaction) {
+                    debug!(
+                        "skipping invalid local compaction [id={}, error={:?}]",
+                        compaction_id, e
+                    );
+                    continue;
+                }
+                if let Some(dst) = compaction.spec().destination() {
+                    if self.destination_claimed_anywhere(dst, |id| id == compaction_id) {
+                        debug!(
+                            "deferring local compaction whose destination is claimed [id={}, dst={}]",
+                            compaction_id, dst
+                        );
+                        continue;
+                    }
+                }
+                let worker_id = self
+                    .embedded
+                    .as_ref()
+                    .expect("embedded fast path")
+                    .worker_id
+                    .clone();
+                let args = match CompactionWorkerHandler::build_job_args(
+                    &compaction,
+                    self.state().db_state(),
+                    &worker_id,
+                ) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        debug!(
+                            "failed to build args for local compaction [id={}, error={:?}]",
+                            compaction_id, e
+                        );
+                        continue;
+                    }
+                };
+                let now = self.system_clock.now();
+                let running = compaction
+                    .with_status(CompactionStatus::Running)
+                    .with_worker(Some(WorkerSpec::new(
+                        worker_id,
+                        now.timestamp_millis() as u64,
+                    )));
+                let embedded = self.embedded.as_mut().expect("embedded fast path");
+                embedded.local_jobs.insert(
+                    compaction_id,
+                    LocalJob {
+                        compaction: running,
+                        started_at: now,
+                        spilled: false,
+                    },
+                );
+                embedded.sync_watermark();
+                embedded.executor.start_compaction_job(args);
+            }
+            return Ok(());
+        }
 
         // Add new compactions up to the max concurrency limit
         let num_specs_added = specs
@@ -1572,11 +1887,22 @@ impl CompactorEventHandler {
     /// guarantees the coordinator has the entry in local state before any
     /// remote worker can transition it onward.
     async fn maybe_validate_submitted_compactions(&mut self) -> Result<(), SlateDBError> {
+        let is_embedded = self.embedded.is_some();
         let mut submitted_compactions = self
             .state()
             .compactions_with_status(&[CompactionStatus::Submitted])
             .cloned()
             .collect::<Vec<_>>();
+        if is_embedded {
+            // Reclaimed or unclaimed Scheduled jobs from a prior process are also
+            // executed directly by the embedded fast-path executor.
+            submitted_compactions.extend(
+                self.state()
+                    .compactions_with_status(&[CompactionStatus::Scheduled])
+                    .filter(|c| c.worker().is_none())
+                    .cloned(),
+            );
+        }
         // Two submissions can name one destination (see the destination check
         // below). A job with stored progress goes first, then the older job.
         submitted_compactions.sort_by_key(|c| (c.ctx().is_none(), c.id()));
@@ -1587,10 +1913,17 @@ impl CompactorEventHandler {
 
         let mut manifest_changed = false;
         let mut scheduled = false;
+        let mut compactions_changed = false;
+        let mut to_dispatch_embedded: Vec<Compaction> = Vec::new();
 
         for compaction in &submitted_compactions {
+            let validation_view = if compaction.scheduled() {
+                compaction.clone().with_status(CompactionStatus::Submitted)
+            } else {
+                compaction.clone()
+            };
             // Validate the candidate compaction; mark as failed if invalid.
-            if let Err(e) = self.validate_compaction(compaction) {
+            if let Err(e) = self.validate_compaction(&validation_view) {
                 error!(
                     "compaction validation failed [error={:?}, compaction={:?}]",
                     compaction, e
@@ -1598,6 +1931,7 @@ impl CompactorEventHandler {
                 self.state_mut().update_compaction(&compaction.id(), |c| {
                     c.set_status(CompactionStatus::Failed)
                 });
+                compactions_changed = true;
                 continue;
             }
 
@@ -1608,10 +1942,7 @@ impl CompactorEventHandler {
             // The spec stays `Submitted`. When the destination is free, it is
             // validated again against the manifest of that time.
             if let Some(dst) = compaction.spec().destination() {
-                if self
-                    .state()
-                    .destination_claimed(dst, |id| id == compaction.id())
-                {
+                if self.destination_claimed_anywhere(dst, |id| id == compaction.id()) {
                     debug!(
                         "deferring compaction whose destination another job owns [compaction={:?}]",
                         compaction
@@ -1631,11 +1962,13 @@ impl CompactorEventHandler {
             if compaction.spec().is_drain() {
                 self.state_mut().finish_drain_compaction(compaction.id());
                 manifest_changed = true;
+                compactions_changed = true;
             } else if let Some(output_sr) = trivial_move_output {
                 info!("trivially moving compaction [spec={}]", compaction.spec());
                 self.state_mut()
                     .finish_compaction(compaction.id(), output_sr);
                 manifest_changed = true;
+                compactions_changed = true;
             } else {
                 // Promotion is the coordinator's last chance to apply
                 // `max_concurrent_compactions`: once an entry is `Scheduled`, any
@@ -1643,12 +1976,10 @@ impl CompactorEventHandler {
                 // `Scheduled` entry is therefore already spoken for and counts
                 // against the limit alongside `Running`. Leave the entry
                 // `Submitted` when the limit is full.
-                let claimed_compaction_count = self
-                    .state()
-                    .active_compactions()
-                    .filter(|c| c.scheduled() || c.running())
-                    .count();
-                if claimed_compaction_count >= self.options.max_concurrent_compactions {
+                let claimed_compaction_count = self.claimed_compaction_count();
+                if !compaction.scheduled()
+                    && claimed_compaction_count >= self.options.max_concurrent_compactions
+                {
                     debug!(
                         "skipping compaction promotion since at capacity [claimed_compactions={}, max_concurrent_compactions={}, compaction={:?}]",
                         claimed_compaction_count,
@@ -1657,15 +1988,38 @@ impl CompactorEventHandler {
                     );
                     continue;
                 }
-                // A job can come back here with its context because a reclaim
-                // moves it to Scheduled, and a restart moves it to Submitted.
-                // We keep the context so the next worker resumes the job and
-                // does not redo its stored output because incremental progress
-                // has been made already.
-                self.state_mut().update_compaction(&compaction.id(), |c| {
-                    c.set_status(CompactionStatus::Scheduled)
-                });
-                scheduled = true;
+                if is_embedded {
+                    let worker_id = self
+                        .embedded
+                        .as_ref()
+                        .expect("embedded fast path")
+                        .worker_id
+                        .clone();
+                    let now_ms = self.system_clock.now().timestamp_millis() as u64;
+                    let worker_spec = WorkerSpec::new(worker_id, now_ms);
+                    self.state_mut().update_compaction(&compaction.id(), |c| {
+                        c.set_status(CompactionStatus::Running);
+                        c.set_worker(Some(worker_spec.clone()));
+                    });
+                    to_dispatch_embedded.push(
+                        compaction
+                            .clone()
+                            .with_status(CompactionStatus::Running)
+                            .with_worker(Some(worker_spec)),
+                    );
+                    compactions_changed = true;
+                } else {
+                    // A job can come back here with its context because a reclaim
+                    // moves it to Scheduled, and a restart moves it to Submitted.
+                    // We keep the context so the next worker resumes the job and
+                    // does not redo its stored output because incremental progress
+                    // has been made already.
+                    self.state_mut().update_compaction(&compaction.id(), |c| {
+                        c.set_status(CompactionStatus::Scheduled)
+                    });
+                    scheduled = true;
+                    compactions_changed = true;
+                }
             }
         }
 
@@ -1675,13 +2029,234 @@ impl CompactorEventHandler {
             self.stats
                 .last_compaction_ts
                 .set(self.system_clock.now().timestamp());
-        } else {
+        } else if compactions_changed {
             self.state_writer.write_compactions_safely().await?;
         }
         if scheduled {
             self.signal_compactions_scheduled();
         }
 
+        if !to_dispatch_embedded.is_empty() {
+            let mut released = false;
+            for compaction in to_dispatch_embedded {
+                let worker_id = self
+                    .embedded
+                    .as_ref()
+                    .expect("embedded fast path")
+                    .worker_id
+                    .clone();
+                match CompactionWorkerHandler::build_job_args(
+                    &compaction,
+                    self.state().db_state(),
+                    &worker_id,
+                ) {
+                    Ok(args) => {
+                        let embedded = self.embedded.as_mut().expect("embedded fast path");
+                        embedded.external_running.insert(compaction.id());
+                        embedded.executor.start_compaction_job(args);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "external compaction invalid when building embedded job args; releasing [id={}, error={:?}]",
+                            compaction.id(),
+                            e
+                        );
+                        self.state_mut().update_compaction(&compaction.id(), |c| {
+                            c.set_status(CompactionStatus::Scheduled);
+                            c.set_worker(None);
+                        });
+                        released = true;
+                    }
+                }
+            }
+            if released {
+                self.state_writer.write_compactions_safely().await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_executor_message(&mut self, msg: WorkerMessage) -> Result<(), SlateDBError> {
+        let WorkerMessage::CompactionJobFinished { id, result } = msg else {
+            return Ok(());
+        };
+        let is_local = self
+            .embedded
+            .as_ref()
+            .is_some_and(|e| e.local_jobs.contains_key(&id));
+        if is_local {
+            let (local_compaction, was_spilled) = {
+                let job = self
+                    .embedded
+                    .as_ref()
+                    .and_then(|e| e.local_jobs.get(&id))
+                    .expect("local job present");
+                (job.compaction.clone(), job.spilled)
+            };
+            let mut terminal_status = CompactionStatus::Failed;
+            match result {
+                Ok(output_sr) => {
+                    let check = local_compaction
+                        .clone()
+                        .with_status(CompactionStatus::Compacted);
+                    if self.validate_compaction(&check).is_ok()
+                        && self.state_mut().apply_compaction_output(
+                            id,
+                            local_compaction.spec(),
+                            output_sr,
+                        )
+                    {
+                        self.state_writer.write_manifest_safely().await?;
+                        self.signal_manifest_compacted();
+                        self.stats
+                            .last_compaction_ts
+                            .set(self.system_clock.now().timestamp());
+                        terminal_status = CompactionStatus::Completed;
+                    }
+                }
+                Err(e) => {
+                    error!("local compaction job failed [id={}, error={:?}]", id, e);
+                }
+            }
+            // Shield 2: remove from local_jobs and advance watermark ONLY after
+            // `write_manifest_safely()` has completed.
+            if let Some(embedded) = self.embedded.as_mut() {
+                embedded.local_jobs.remove(&id);
+                embedded.sync_watermark();
+            }
+            if was_spilled {
+                self.state_mut()
+                    .update_compaction(&id, |c| c.set_status(terminal_status));
+                self.state_writer.write_compactions_safely().await?;
+            }
+            self.maybe_schedule_compactions().await?;
+            self.maybe_validate_submitted_compactions().await?;
+            return Ok(());
+        }
+
+        let is_external = self
+            .embedded
+            .as_mut()
+            .is_some_and(|e| e.external_running.remove(&id));
+        if !is_external {
+            return Ok(());
+        }
+
+        match result {
+            Ok(output_sr) => {
+                let Some(existing) = self.state().compactions().value.get(&id).cloned() else {
+                    return Ok(());
+                };
+                let compacted = existing
+                    .with_status(CompactionStatus::Compacted)
+                    .with_output_ssts(
+                        output_sr
+                            .sst_views()
+                            .iter()
+                            .map(|v| v.sst.clone())
+                            .collect(),
+                    );
+                let mut manifest_changed = false;
+                if self.validate_compaction(&compacted).is_ok() {
+                    self.state_mut().finish_compaction(id, output_sr);
+                    manifest_changed = self
+                        .state()
+                        .compactions()
+                        .value
+                        .get(&id)
+                        .is_some_and(|c| c.status() == CompactionStatus::Completed);
+                } else {
+                    self.state_mut()
+                        .update_compaction(&id, |c| c.set_status(CompactionStatus::Failed));
+                }
+                if manifest_changed {
+                    self.state_writer.write_manifest_safely().await?;
+                    self.signal_manifest_compacted();
+                    self.stats
+                        .last_compaction_ts
+                        .set(self.system_clock.now().timestamp());
+                }
+                self.state_writer.write_compactions_safely().await?;
+                if let Some(embedded) = self.embedded.as_mut() {
+                    embedded.external_retry_count = 0;
+                    embedded.external_retry_pending = false;
+                }
+                self.maybe_schedule_compactions().await?;
+                self.maybe_validate_submitted_compactions().await?;
+            }
+            Err(e) => {
+                error!("external compaction job failed [id={}, error={:?}]", id, e);
+                self.state_mut().update_compaction(&id, |c| {
+                    c.set_status(CompactionStatus::Scheduled);
+                    c.set_worker(None);
+                });
+                self.state_writer.write_compactions_safely().await?;
+                if let Some(embedded) = self.embedded.as_mut() {
+                    if embedded.external_retry_count < MAX_EMBEDDED_EXTERNAL_RETRIES {
+                        embedded.external_retry_count += 1;
+                        embedded.external_retry_pending = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Shield 4: spill any local fast-path job that has run longer than
+    /// `local_job_spill_after` into `.compactions` so external `Admin::run_gc_once`
+    /// observes its start watermark.
+    async fn spill_long_running_local_jobs(&mut self) -> Result<(), SlateDBError> {
+        let Some(spill_after) = self.options.local_job_spill_after else {
+            return Ok(());
+        };
+        let now = self.system_clock.now();
+        // RFC-0029 (`compaction_job_id_cutoff`) rejects any new `.compactions` entry whose
+        // ULID timestamp is strictly older than the current maximum job timestamp in
+        // `.compactions`. Only spill local jobs that satisfy this monotonic cutoff; any
+        // older local job (started before a newer external submission) stays tracked in
+        // `local_jobs` (`spilled = false`) so Shield 2 and scheduler accounting remain intact
+        // without failing `write_compactions_safely()`.
+        let min_allowed_ts = self
+            .state()
+            .compactions()
+            .value
+            .iter()
+            .map(|c| c.id().timestamp_ms())
+            .max()
+            .unwrap_or(0);
+        let to_spill: Vec<(Ulid, Compaction)> = match self.embedded.as_ref() {
+            Some(embedded) => embedded
+                .local_jobs
+                .iter()
+                .filter(|(id, j)| {
+                    !j.spilled
+                        && id.timestamp_ms() >= min_allowed_ts
+                        && (now - j.started_at).to_std().unwrap_or_default() >= spill_after
+                })
+                .map(|(id, j)| (*id, j.compaction.clone()))
+                .collect(),
+            None => return Ok(()),
+        };
+        if to_spill.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Ulid> = to_spill.iter().map(|(id, _)| *id).collect();
+        for (_, c) in to_spill {
+            info!(
+                "spilling long-running local compaction to .compactions for external GC safety [id={}]",
+                c.id()
+            );
+            self.state_mut().insert_spilled_compaction(c);
+        }
+        self.state_writer.write_compactions_safely().await?;
+        if let Some(embedded) = self.embedded.as_mut() {
+            for id in ids {
+                if let Some(job) = embedded.local_jobs.get_mut(&id) {
+                    job.spilled = true;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1728,10 +2303,29 @@ impl CompactorEventHandler {
     }
 
     fn running_compaction_count(&self) -> usize {
-        self.state()
+        let persisted = self
+            .state()
             .active_compactions()
             .filter(|c| c.running())
-            .count()
+            .count();
+        let unspilled_local = self
+            .embedded
+            .as_ref()
+            .map_or(0, |e| e.local_jobs.values().filter(|j| !j.spilled).count());
+        persisted + unspilled_local
+    }
+
+    fn claimed_compaction_count(&self) -> usize {
+        let persisted = self
+            .state()
+            .active_compactions()
+            .filter(|c| c.scheduled() || c.running())
+            .count();
+        let unspilled_local = self
+            .embedded
+            .as_ref()
+            .map_or(0, |e| e.local_jobs.values().filter(|j| !j.spilled).count());
+        persisted + unspilled_local
     }
 }
 
@@ -8599,5 +9193,198 @@ mod tests {
             "should be reclaimed"
         );
         assert!(c.worker().is_none(), "worker should remain cleared");
+    }
+
+    /// Regression test (P0-1): an embedded fast-path coordinator never writes periodic
+    /// `.compactions` heartbeats for its own in-process running jobs, so
+    /// `reclaim_stale_workers` must NOT reclaim active `external_running` or spilled
+    /// `local_jobs` after `worker_heartbeat_timeout` elapses.
+    #[tokio::test]
+    async fn test_embedded_running_jobs_not_reclaimed_past_heartbeat_timeout() {
+        let system_clock = Arc::new(MockSystemClock::new());
+        let options = Arc::new(CompactorOptions {
+            worker_heartbeat_timeout: Duration::from_secs(30),
+            local_job_spill_after: Some(Duration::from_secs(60)),
+            embedded_fast_path: true,
+            ..compactor_options()
+        });
+        let mut fixture = CompactorEventHandlerTestFixture::new_with_clock(
+            system_clock.clone() as Arc<dyn SystemClock>,
+            options,
+        )
+        .await;
+        let (handler, _state) = fixture.handler.with_embedded_fast_path(
+            "embedded-1".to_string(),
+            fixture.real_executor.clone(),
+            fixture.real_executor_rx.clone(),
+        );
+        fixture.handler = handler;
+        fixture.handler.state_writer.refresh().await.unwrap();
+
+        let ext_id = Ulid::new();
+        let started_ms = system_clock.now().timestamp_millis() as u64;
+        let ext_compaction = Compaction::new(ext_id, CompactionSpec::new(vec![], 0))
+            .with_status(CompactionStatus::Running)
+            .with_worker(Some(WorkerSpec::new("embedded-1".to_string(), started_ms)));
+        fixture
+            .handler
+            .state_mut()
+            .insert_compaction_for_test(ext_compaction);
+        fixture
+            .handler
+            .embedded
+            .as_mut()
+            .unwrap()
+            .external_running
+            .insert(ext_id);
+        fixture
+            .handler
+            .state_writer
+            .write_compactions_safely()
+            .await
+            .unwrap();
+
+        // Advance well past the 30s heartbeat timeout.
+        system_clock.advance(Duration::from_secs(120)).await;
+        fixture
+            .handler
+            .reclaim_stale_workers()
+            .await
+            .expect("reclaim_stale_workers failed");
+
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        let c = stored.get(&ext_id).expect("external compaction missing");
+        assert_eq!(
+            c.status(),
+            CompactionStatus::Running,
+            "embedded external job must not be reclaimed while still running"
+        );
+    }
+
+    /// Regression test (P0-2 & P1-3): spilling a long-running local job succeeds even when
+    /// an external `Submitted` compaction targets the same `dst`, stays immune to stale
+    /// reclaim, and is marked `Failed` on graceful `cleanup()`.
+    #[tokio::test]
+    async fn test_embedded_local_spill_with_conflicting_submitted_and_cleanup() {
+        let system_clock = Arc::new(MockSystemClock::new());
+        let options = Arc::new(CompactorOptions {
+            worker_heartbeat_timeout: Duration::from_secs(30),
+            local_job_spill_after: Some(Duration::from_secs(60)),
+            embedded_fast_path: true,
+            ..compactor_options()
+        });
+        let mut fixture = CompactorEventHandlerTestFixture::new_with_clock(
+            system_clock.clone() as Arc<dyn SystemClock>,
+            options,
+        )
+        .await;
+        let (handler, _state) = fixture.handler.with_embedded_fast_path(
+            "embedded-1".to_string(),
+            fixture.real_executor.clone(),
+            fixture.real_executor_rx.clone(),
+        );
+        fixture.handler = handler;
+        fixture.handler.state_writer.refresh().await.unwrap();
+
+        let started_at = system_clock.now();
+        let started_ms = started_at.timestamp_millis() as u64;
+        // External `Submitted` job targeting the same destination `0` (same-ms timestamp so
+        // RFC-0029 `compaction_job_id_cutoff` permits spilling `local_id`).
+        let ext_id = Ulid::from_parts(started_ms, 1);
+        let ext_submitted = Compaction::new(ext_id, CompactionSpec::new(vec![], 0))
+            .with_status(CompactionStatus::Submitted);
+        fixture
+            .handler
+            .state_mut()
+            .add_compaction(ext_submitted)
+            .unwrap();
+        fixture
+            .handler
+            .state_writer
+            .write_compactions_safely()
+            .await
+            .unwrap();
+
+        let local_id = Ulid::from_parts(started_ms, 2);
+        let local_compaction = Compaction::new(local_id, CompactionSpec::new(vec![], 0))
+            .with_status(CompactionStatus::Running)
+            .with_worker(Some(WorkerSpec::new("embedded-1".to_string(), started_ms)));
+        fixture
+            .handler
+            .embedded
+            .as_mut()
+            .unwrap()
+            .local_jobs
+            .insert(
+                local_id,
+                LocalJob {
+                    compaction: local_compaction,
+                    started_at,
+                    spilled: false,
+                },
+            );
+
+        // Advance past both `local_job_spill_after` (60s) and `worker_heartbeat_timeout` (30s).
+        system_clock.advance(Duration::from_secs(90)).await;
+        fixture
+            .handler
+            .spill_long_running_local_jobs()
+            .await
+            .unwrap();
+
+        // Local job MUST be persisted in `.compactions` alongside the external Submitted job.
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        let spilled = stored
+            .get(&local_id)
+            .expect("spilled local job must be persisted even with Submitted dst conflict");
+        assert_eq!(spilled.status(), CompactionStatus::Running);
+        assert!(
+            fixture
+                .handler
+                .embedded
+                .as_ref()
+                .unwrap()
+                .local_jobs
+                .get(&local_id)
+                .unwrap()
+                .spilled
+        );
+
+        // Reclaim must NOT touch the spilled local job.
+        fixture.handler.reclaim_stale_workers().await.unwrap();
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        assert_eq!(
+            stored.get(&local_id).unwrap().status(),
+            CompactionStatus::Running
+        );
+
+        // Graceful shutdown cleanup must mark the spilled local job Failed (not zombie Running).
+        let empty = futures::StreamExt::boxed(futures::stream::empty());
+        fixture.handler.cleanup(empty, Ok(())).await.unwrap();
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        assert_eq!(
+            stored.get(&local_id).unwrap().status(),
+            CompactionStatus::Failed
+        );
     }
 }

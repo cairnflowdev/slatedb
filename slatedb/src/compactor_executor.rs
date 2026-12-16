@@ -239,7 +239,15 @@ pub(crate) struct TokioCompactionExecutor {
 }
 
 impl TokioCompactionExecutor {
+    #[cfg(test)]
     pub(crate) fn new(opts: TokioCompactionExecutorOptions) -> Self {
+        Self::new_with_semaphore(opts, None)
+    }
+
+    pub(crate) fn new_with_semaphore(
+        opts: TokioCompactionExecutorOptions,
+        concurrency_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Self {
         let stats = opts.stats;
         let merge_operator = opts.merge_operator.map(|merge_operator| {
             instrument_merge_operator(
@@ -262,6 +270,7 @@ impl TokioCompactionExecutor {
                 is_stopped: AtomicBool::new(false),
                 manifest_store: opts.manifest_store,
                 merge_operator,
+                concurrency_semaphore,
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: opts.compaction_filter_supplier,
             }),
@@ -316,6 +325,7 @@ pub(crate) struct TokioCompactionExecutorInner {
     is_stopped: AtomicBool,
     manifest_store: Arc<ManifestStore>,
     merge_operator: Option<MergeOperatorType>,
+    concurrency_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
 }
@@ -672,6 +682,14 @@ impl TokioCompactionExecutorInner {
                     });
                 },
                 async move {
+                    let _permit = match &this.concurrency_semaphore {
+                        Some(sem) => Some(
+                            sem.acquire()
+                                .await
+                                .map_err(|_| SlateDBError::CompactorExecutorFailed)?,
+                        ),
+                        None => None,
+                    };
                     let progress = move |bytes_processed: u64, output_ssts: &[SsTableHandle]| {
                         // Allow send() for the same reason as the cleanup fn
                         // above: a dropped receiver means the parent job is

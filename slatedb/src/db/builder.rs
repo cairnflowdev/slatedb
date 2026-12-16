@@ -124,17 +124,18 @@ use crate::cached_object_store::CachedObjectStore;
 use crate::clone::{SegmentFilterFn, SegmentProjectionFn};
 #[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::CompactionFilterSupplier;
-use crate::compaction_signals::CompactionSignals;
+use crate::compaction_signals::{CompactionSignals, EmbeddedCompactionState};
 use crate::compaction_worker::{
     CompactionWorker, CompactionWorkerHandler, WorkerMessage, COMPACTION_WORKER_TASK_NAME,
 };
 use crate::compactions_store::CompactionsStore;
-use crate::compactor::stats::CompactionStats;
+use crate::compactor::stats::{CompactionStats, WorkerStats};
 use crate::compactor::CompactorEventHandler;
 use crate::compactor::CompactorMessage;
 use crate::compactor::SizeTieredCompactionSchedulerSupplier;
 use crate::compactor::COMPACTOR_TASK_NAME;
 use crate::compactor::{CompactionSchedulerSupplier, Compactor};
+use crate::compactor_executor::{TokioCompactionExecutor, TokioCompactionExecutorOptions};
 use crate::config::DbReaderOptions;
 use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
@@ -162,7 +163,7 @@ use crate::retrying_object_store::RetryingObjectStore;
 use crate::tablestore::{TableStore, TableStoreKind};
 use crate::utils::ObjectStoreType;
 use crate::utils::SafeSender;
-use crate::utils::WatchableOnceCell;
+use crate::utils::{IdGenerator, WatchableOnceCell};
 use crate::wal;
 use crate::wal::slatedb::admin::SlateDbWalAdmin;
 use crate::wal::slatedb::store::WalTableStore;
@@ -186,10 +187,12 @@ pub struct DbBuilder<P: Into<Path>> {
     main_object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     db_cache: Option<DbCacheAndScope>,
+    share_clone_cache: bool,
     block_cache_policy: BlockCachePolicy,
     system_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
     write_runtime: Option<Handle>,
+    flush_runtime: Option<Handle>,
     compactor_builder: Option<CompactorBuilder<Path>>,
     gc_builder: Option<GarbageCollectorBuilder<Path>>,
     fp_registry: Arc<FailPointRegistry>,
@@ -220,10 +223,12 @@ impl<P: Into<Path>> DbBuilder<P> {
             settings: Settings::default(),
             wal_object_store: None,
             db_cache: default_db_cache(),
+            share_clone_cache: false,
             block_cache_policy: BlockCachePolicy::default(),
             system_clock: None,
             gc_runtime: None,
             write_runtime: None,
+            flush_runtime: None,
             compactor_builder: None,
             gc_builder: None,
             fp_registry: Arc::new(FailPointRegistry::new()),
@@ -320,6 +325,16 @@ impl<P: Into<Path>> DbBuilder<P> {
         self
     }
 
+    /// Shares decoded SST cache entries across clones that live in the same object store
+    /// by scoping keys by each SST's origin compacted directory rather than `db_cache_id`.
+    ///
+    /// Only enable when every database sharing `db_cache` targets the same object store
+    /// with non-overlapping root paths (so distinct buckets cannot collide on path).
+    pub fn with_shared_clone_cache(mut self, enabled: bool) -> Self {
+        self.share_clone_cache = enabled;
+        self
+    }
+
     /// Disables the sst block/metadata cache
     pub fn with_db_cache_disabled(mut self) -> Self {
         self.db_cache = None;
@@ -374,6 +389,14 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// [`enable_time`]: tokio::runtime::Builder::enable_time
     pub fn with_write_runtime(mut self, runtime: Handle) -> Self {
         self.write_runtime = Some(runtime);
+        self
+    }
+
+    /// Runs the memtable flusher tasks (L0 SST uploaders, flush tracker and manifest
+    /// writer) on `runtime` instead of the runtime the database is built on, while
+    /// keeping the hot-path batch-writer on its own runtime.
+    pub fn with_flush_runtime(mut self, runtime: Handle) -> Self {
+        self.flush_runtime = Some(runtime);
         self
     }
 
@@ -683,12 +706,16 @@ impl<P: Into<Path>> DbBuilder<P> {
         // Create path resolver and table store
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let db_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(DbCacheWrapper::new(
+            let mut wrapper = DbCacheWrapper::new(
                 db_cache.cache.clone(),
                 &recorder,
                 system_clock.clone(),
                 db_cache.db_cache_id,
-            )) as Arc<dyn DbCache>
+            );
+            if self.share_clone_cache {
+                wrapper = wrapper.with_path_resolver(path_resolver.clone());
+            }
+            Arc::new(wrapper) as Arc<dyn DbCache>
         });
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_main_object_store.clone(),
@@ -841,6 +868,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             .as_ref()
             .map(|_| CompactionSignals::default());
 
+        let mut embedded_compaction_state: Option<Arc<EmbeddedCompactionState>> = None;
         if let Some(mut compactor_builder) = compactor_builder {
             compactor_builder.options.metric_level = compactor_builder
                 .options
@@ -877,6 +905,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                     compactions_store.clone(),
                 )
                 .await?;
+            embedded_compaction_state = compactor_handlers.embedded_state;
             let signals = compaction_signals
                 .clone()
                 .expect("signals exist when a compactor is configured");
@@ -947,6 +976,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                     compactions_store.clone(),
                     gc_object_store,
                 )
+                .with_embedded_compaction_state(embedded_compaction_state)
                 .with_db_status(inner.status_manager.subscribe());
             // Garbage collector only uses tickers, so pass in a dummy rx channel
             let (_, rx) = async_channel::unbounded();
@@ -956,10 +986,11 @@ impl<P: Into<Path>> DbBuilder<P> {
 
         // Start the memtable flusher before WAL replay so that
         // replayed immutable memtables can be flushed concurrently.
+        let flush_handle = self.flush_runtime.as_ref().unwrap_or(&tokio_handle);
         memtable_flusher.start(
             inner.clone(),
             manifest,
-            &tokio_handle,
+            flush_handle,
             &task_executor,
             inner.status_manager.as_ref(),
             compaction_signals.clone(),
@@ -1130,6 +1161,7 @@ pub struct GarbageCollectorBuilder<P: Into<Path>> {
     metrics_recorder: Arc<dyn MetricsRecorder>,
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
+    boundary_trust_window: Option<Duration>,
 }
 
 impl<P: Into<Path>> GarbageCollectorBuilder<P> {
@@ -1144,6 +1176,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             system_clock: Arc::new(DefaultSystemClock::default()),
             rand: Arc::new(DbRand::default()),
+            boundary_trust_window: None,
         }
     }
 
@@ -1159,6 +1192,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             metrics_recorder: self.metrics_recorder,
             system_clock: self.system_clock,
             rand: self.rand,
+            boundary_trust_window: self.boundary_trust_window,
         }
     }
 
@@ -1203,6 +1237,13 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
 
     pub fn with_wal_gc(mut self, wal_gc: Arc<dyn WalGc>) -> Self {
         self.wal_gc = Some(wal_gc);
+        self
+    }
+
+    /// Sets the boundary trust window for manifest and compactions reads (see
+    /// [`DbBuilder::with_boundary_trust_window`]).
+    pub fn with_boundary_trust_window(mut self, window: Duration) -> Self {
+        self.boundary_trust_window = Some(window);
         self
     }
 
@@ -1260,13 +1301,18 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
                 self.options.object_store_max_retries,
             )
         });
-        let manifest_store = Arc::new(ManifestStore::new(
+        let boundary_trust = self
+            .boundary_trust_window
+            .map(|w| (w, self.system_clock.clone()));
+        let manifest_store = Arc::new(ManifestStore::new_with_boundary_trust(
             &path,
             retrying_main_object_store.clone(),
+            boundary_trust.clone(),
         ));
-        let compactions_store = Arc::new(CompactionsStore::new(
+        let compactions_store = Arc::new(CompactionsStore::new_with_boundary_trust(
             &path,
             retrying_main_object_store.clone(),
+            boundary_trust,
         ));
         let table_store = Arc::new(TableStore::new(
             retrying_main_object_store.clone(),
@@ -1306,11 +1352,13 @@ pub(crate) struct CompactorHandlers {
     /// Receiver for the coordinator's messages.
     pub(crate) rx: async_channel::Receiver<CompactorMessage>,
     /// The embedded worker handler and its receiver, present when
-    /// [`CompactorOptions::worker`] is `Some`.
+    /// [`CompactorOptions::worker`] is `Some` and `embedded_fast_path` is `false`.
     pub(crate) worker: Option<(
         CompactionWorkerHandler,
         async_channel::Receiver<WorkerMessage>,
     )>,
+    /// Shared embedded fast-path state passed to the in-process `CompactedGcTask`.
+    pub(crate) embedded_state: Option<Arc<EmbeddedCompactionState>>,
 }
 
 /// Builder for creating new Compactor instances.
@@ -1333,6 +1381,7 @@ pub struct CompactorBuilder<P: Into<Path>> {
     filter_policies: Vec<Arc<dyn FilterPolicy>>,
     sst_block_size: Option<SstBlockSize>,
     sst_block_alignment: bool,
+    concurrency_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
 }
@@ -1357,6 +1406,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             filter_policies: default_filter_policies(),
             sst_block_size: None,
             sst_block_alignment: false,
+            concurrency_semaphore: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
         }
@@ -1380,6 +1430,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             filter_policies: self.filter_policies,
             sst_block_size: self.sst_block_size,
             sst_block_alignment: self.sst_block_alignment,
+            concurrency_semaphore: self.concurrency_semaphore,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
         }
@@ -1389,6 +1440,12 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     #[allow(unused)]
     pub fn with_runtime(mut self, compaction_runtime: Handle) -> Self {
         self.compaction_runtime = compaction_runtime;
+        self
+    }
+
+    /// Limits total concurrent subcompactions across databases sharing the same semaphore.
+    pub fn with_concurrency_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.concurrency_semaphore = Some(semaphore);
         self
     }
 
@@ -1603,8 +1660,44 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.expected_epoch,
         )
         .await?;
+        if options.embedded_fast_path {
+            if let Some(worker_options) = options.worker.clone() {
+                let (worker_tx, worker_rx) = async_channel::unbounded::<WorkerMessage>();
+                let worker_id = self
+                    .rand
+                    .rng()
+                    .gen_ulid(self.system_clock.as_ref())
+                    .to_string();
+                let worker_stats = WorkerStats::new(&recorder, &worker_id);
+                let executor = Arc::new(TokioCompactionExecutor::new_with_semaphore(
+                    TokioCompactionExecutorOptions {
+                        handle: self.compaction_runtime,
+                        options: Arc::new(worker_options),
+                        worker_tx,
+                        table_store,
+                        rand: self.rand,
+                        stats,
+                        worker_stats,
+                        clock: self.system_clock,
+                        manifest_store,
+                        merge_operator: self.merge_operator,
+                        #[cfg(feature = "compaction_filters")]
+                        compaction_filter_supplier: self.compaction_filter_supplier,
+                    },
+                    self.concurrency_semaphore,
+                ));
+                let (handler, embedded_state) =
+                    handler.with_embedded_fast_path(worker_id, executor, worker_rx);
+                return Ok(CompactorHandlers {
+                    handler,
+                    rx,
+                    worker: None,
+                    embedded_state: Some(embedded_state),
+                });
+            }
+        }
         let worker = options.worker.clone().map(|worker_options| {
-            CompactionWorkerHandler::build_worker_handler(
+            CompactionWorkerHandler::build_worker_handler_with_semaphore(
                 manifest_store,
                 compactions_store,
                 table_store,
@@ -1616,6 +1709,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
                 self.system_clock,
                 self.fp_registry,
                 self.merge_operator,
+                self.concurrency_semaphore,
                 #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier,
             )
@@ -1624,6 +1718,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             handler,
             rx,
             worker,
+            embedded_state: None,
         })
     }
 }
@@ -1901,6 +1996,7 @@ pub struct DbReaderBuilder<P: Into<Path>> {
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     wal_reader: Option<Arc<dyn wal::WalReader>>,
     db_cache: Option<DbCacheAndScope>,
+    share_clone_cache: bool,
     mode: DbReaderMode,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
@@ -1922,6 +2018,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             wal_object_store: None,
             wal_reader: None,
             db_cache: default_db_cache(),
+            share_clone_cache: false,
             mode: DbReaderMode::default(),
             merge_operator: None,
             block_transformer: None,
@@ -2007,6 +2104,16 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             Arc::new(UnownedDbCache::new(db_cache)),
             db_cache_id,
         ));
+        self
+    }
+
+    /// Shares decoded SST cache entries across clones that live in the same object store
+    /// by scoping keys by each SST's origin compacted directory rather than `db_cache_id`.
+    ///
+    /// Only enable when every database sharing `db_cache` targets the same object store
+    /// with non-overlapping root paths (so distinct buckets cannot collide on path).
+    pub fn with_shared_clone_cache(mut self, enabled: bool) -> Self {
+        self.share_clone_cache = enabled;
         self
     }
 
@@ -2156,13 +2263,18 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             (None, _) => HashMap::new(),
         };
 
+        let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let wrapped_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(DbCacheWrapper::new(
+            let mut wrapper = DbCacheWrapper::new(
                 db_cache.cache.clone(),
                 &recorder,
                 self.system_clock.clone(),
                 db_cache.db_cache_id,
-            )) as Arc<dyn DbCache>
+            );
+            if self.share_clone_cache {
+                wrapper = wrapper.with_path_resolver(path_resolver.clone());
+            }
+            Arc::new(wrapper) as Arc<dyn DbCache>
         });
 
         let sst_format = SsTableFormat {
@@ -2170,7 +2282,6 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             block_transformer: self.block_transformer,
             ..SsTableFormat::default()
         };
-        let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let fp_registry = Arc::new(FailPointRegistry::new());
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_object_store,
@@ -3018,6 +3129,43 @@ mod tests {
 
         // Close flushes through the batch-writer and joins it.
         writer.block_on(db.close()).expect("failed to close db");
+    }
+
+    #[test]
+    fn test_flush_runtime_serves_flushes_and_close() {
+        let caller = RuntimeBuilder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("failed to build caller runtime");
+        let flusher = Runtime::new().expect("failed to build flush runtime");
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = caller
+            .block_on(
+                crate::Db::builder(
+                    Path::from("test_flush_runtime_serves_flushes_and_close"),
+                    object_store,
+                )
+                .with_flush_runtime(flusher.handle().clone())
+                .build(),
+            )
+            .expect("failed to build db");
+
+        caller.block_on(async {
+            db.put(b"k1", b"v1").await.expect("failed to put");
+            db.flush_with_options(crate::config::FlushOptions {
+                flush_type: crate::config::FlushType::MemTable,
+            })
+            .await
+            .expect("failed to flush memtable");
+            let value = db
+                .get(b"k1")
+                .await
+                .expect("failed to get")
+                .expect("expected flushed value");
+            assert_eq!(value.as_ref(), b"v1");
+            db.close().await.expect("failed to close db");
+        });
     }
 
     #[tokio::test]

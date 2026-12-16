@@ -37,9 +37,11 @@
 //! listener always reads the current state from the object store, so one event
 //! is enough.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
 
 use crate::dispatcher::Notifier;
@@ -87,12 +89,57 @@ impl<T: Send + 'static> Notifier<T> for SignalNotifier<T> {
 pub(crate) struct CompactionSignals {
     /// The writer added L0 SSTs to the manifest.
     pub(crate) l0_flushed: Signal,
+    /// An explicit external wake (`Db::wake_compactor`), e.g. after `Admin::submit_compaction`.
+    pub(crate) external_wake: Signal,
     /// The coordinator marked one or more compactions `Scheduled`.
     pub(crate) compactions_scheduled: Signal,
     /// The worker wrote a `Compacted` result to `.compactions`.
     pub(crate) compaction_finished: Signal,
     /// The coordinator wrote a manifest that changes the LSM tree.
     pub(crate) manifest_compacted: Signal,
+}
+
+/// Shared state between an embedded fast-path compactor and the in-process
+/// `CompactedGcTask` running in the same `Db`.
+///
+/// The coordinator updates `active_watermark_ms` **before** dispatching any local
+/// compaction job and only advances/clears it **after** the manifest write carrying
+/// the job's outputs succeeds. `CompactedGcTask` reads `active_watermark_dt()`
+/// **before** reading the manifest, and verifies `manifest.compactor_epoch ==
+/// compactor_epoch()` before deleting any SST (fencing stale/zombie GC passes).
+#[derive(Debug)]
+pub(crate) struct EmbeddedCompactionState {
+    compactor_epoch: u64,
+    /// Minimum ULID timestamp (ms since UNIX_EPOCH) of all currently active
+    /// in-memory local compactions, or `u64::MAX` when no local compaction is running.
+    active_watermark_ms: AtomicU64,
+}
+
+impl EmbeddedCompactionState {
+    pub(crate) fn new(compactor_epoch: u64) -> Self {
+        Self {
+            compactor_epoch,
+            active_watermark_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn compactor_epoch(&self) -> u64 {
+        self.compactor_epoch
+    }
+
+    pub(crate) fn set_active_watermark_ms(&self, watermark_ms: Option<u64>) {
+        self.active_watermark_ms
+            .store(watermark_ms.unwrap_or(u64::MAX), Ordering::Release);
+    }
+
+    pub(crate) fn active_watermark_dt(&self) -> Option<DateTime<Utc>> {
+        let ms = self.active_watermark_ms.load(Ordering::Acquire);
+        if ms == u64::MAX {
+            None
+        } else {
+            DateTime::<Utc>::from_timestamp_millis(ms as i64)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,5 +445,90 @@ mod tests {
             .await
             .expect("listener must wake")
             .expect("task must not panic");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn embedded_fast_path_compacts_with_zero_compactions_puts_and_runs_admin_submissions() {
+        use crate::admin::AdminBuilder;
+        use crate::compactor_state::{CompactionSpec, CompactionStatus, SourceId};
+        use object_store::ObjectStore;
+
+        let store = CountingObjectStore::new();
+        let mut settings = settings_without_polls(8);
+        if let Some(ref mut compactor) = settings.compactor_options {
+            compactor.embedded_fast_path = true;
+        }
+        let db = open_db(store.clone(), settings).await;
+        // Let startup finish before counting `.compactions` objects.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let count_compaction_files = || {
+            let store = store.clone();
+            async move {
+                use futures::TryStreamExt;
+                let prefix = Path::from("/tmp/test_compaction_signals/compactions");
+                store
+                    .list(Some(&prefix))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+        let before_files = count_compaction_files().await;
+
+        for i in 0..4 {
+            write_l0(&db, i).await;
+        }
+        wait_for_sorted_run(&db).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after_files = count_compaction_files().await;
+        assert_eq!(
+            after_files, before_files,
+            "embedded fast path must write 0 .compactions objects for routine L0 compactions"
+        );
+
+        // External Admin::submit_compaction still flows through `.compactions` and completes.
+        write_l0(&db, 4).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let admin = AdminBuilder::new("/tmp/test_compaction_signals", store.clone()).build();
+        let manifest = admin.read_manifest(None).await.unwrap().unwrap();
+        let mut sources: Vec<SourceId> = manifest
+            .l0()
+            .iter()
+            .map(|v| SourceId::SstView(v.id))
+            .collect();
+        sources.extend(
+            manifest
+                .compacted()
+                .iter()
+                .map(|r| SourceId::SortedRun(r.id)),
+        );
+        let dst = manifest.compacted().last().map_or(0, |r| r.id);
+        let submitted = admin
+            .submit_compaction(CompactionSpec::new(sources, dst))
+            .await
+            .unwrap()
+            .id();
+        db.wake_compactor();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(c) = admin.read_compaction(submitted, None).await.unwrap() {
+                if c.status() == CompactionStatus::Completed {
+                    break;
+                }
+                assert_ne!(
+                    c.status(),
+                    CompactionStatus::Failed,
+                    "admin compaction failed unexpectedly"
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "admin compaction did not complete under embedded fast path"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        db.close().await.unwrap();
     }
 }

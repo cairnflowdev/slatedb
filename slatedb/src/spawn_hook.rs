@@ -44,10 +44,16 @@ pub fn set_spawn_hook(hook: Box<SpawnHook>) -> bool {
 }
 
 /// Wraps `future` so that it runs in the scope the hook returns for `name`.
+///
+/// When no hook is installed (or the hook returns `None`), returns
+/// [`Scoped::Direct`] with zero heap allocation.
 pub(crate) fn scoped<F: Future>(name: Option<&str>, future: F) -> Scoped<F> {
-    Scoped {
-        inner: Box::pin(future),
-        scope: HOOK.get().and_then(|hook| hook(name)),
+    match HOOK.get().and_then(|hook| hook(name)) {
+        Some(scope) => Scoped::Hooked {
+            inner: future,
+            scope,
+        },
+        None => Scoped::Direct(future),
     }
 }
 
@@ -57,31 +63,36 @@ pub(crate) fn base_name(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
 }
 
-/// A future that polls `inner` inside `scope`.
-pub(crate) struct Scoped<F> {
-    inner: Pin<Box<F>>,
-    scope: Option<Arc<dyn TaskScope>>,
+/// A future that polls `inner` directly or inside `scope` without extra boxing.
+pub(crate) enum Scoped<F> {
+    Direct(F),
+    Hooked { inner: F, scope: Arc<dyn TaskScope> },
 }
 
 impl<F: Future> Future for Scoped<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let this = self.get_mut();
-        let Some(scope) = &this.scope else {
-            return this.inner.as_mut().poll(cx);
-        };
-        let inner = &mut this.inner;
-        let mut out = None;
-        scope.enter(&mut || {
-            if out.is_none() {
-                out = Some(inner.as_mut().poll(cx));
+        // SAFETY: `inner` is structurally pinned in both variants and is never moved
+        // once `self` is pinned; `scope` is only read by shared reference.
+        unsafe {
+            match self.get_unchecked_mut() {
+                Self::Direct(inner) => Pin::new_unchecked(inner).poll(cx),
+                Self::Hooked { inner, scope } => {
+                    let mut inner = Pin::new_unchecked(inner);
+                    let mut out = None;
+                    scope.enter(&mut || {
+                        if out.is_none() {
+                            out = Some(inner.as_mut().poll(cx));
+                        }
+                    });
+                    // A scope that did not call `poll` must not stall the task.
+                    match out {
+                        Some(poll) => poll,
+                        None => inner.as_mut().poll(cx),
+                    }
+                }
             }
-        });
-        // A scope that did not call `poll` must not stall the task.
-        match out {
-            Some(poll) => poll,
-            None => this.inner.as_mut().poll(cx),
         }
     }
 }
@@ -114,12 +125,12 @@ mod tests {
     #[tokio::test]
     async fn every_poll_runs_inside_the_scope() {
         let scope = Arc::new(Counting(Default::default()));
-        let fut = Scoped {
-            inner: Box::pin(async {
+        let fut = Scoped::Hooked {
+            inner: async {
                 tokio::task::yield_now().await;
                 7
-            }),
-            scope: Some(scope.clone() as Arc<dyn TaskScope>),
+            },
+            scope: scope.clone() as Arc<dyn TaskScope>,
         };
         assert_eq!(fut.await, 7);
         assert_eq!(scope.0.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -127,10 +138,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_scope_that_skips_the_poll_does_not_stall_the_task() {
-        let fut = Scoped {
-            inner: Box::pin(async { 3 }),
-            scope: Some(Arc::new(Skipping) as Arc<dyn TaskScope>),
+        let fut = Scoped::Hooked {
+            inner: async { 3 },
+            scope: Arc::new(Skipping) as Arc<dyn TaskScope>,
         };
         assert_eq!(fut.await, 3);
+    }
+
+    #[tokio::test]
+    async fn direct_variant_polls_inner_without_scope() {
+        let fut = Scoped::Direct(async {
+            tokio::task::yield_now().await;
+            42
+        });
+        assert_eq!(fut.await, 42);
     }
 }

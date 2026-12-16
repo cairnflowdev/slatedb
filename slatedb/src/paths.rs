@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use crate::db_state::SsTableId;
 use crate::error::SlateDBError;
 use crate::wal::slatedb::store::WalFileId;
 use object_store::path::Path;
+use siphasher::sip::SipHasher13;
 use ulid::{Ulid, ULID_LEN};
 
 const WAL_PATH: &str = "wal";
@@ -33,8 +35,13 @@ pub struct PathResolver {
     /// `<root_path>/compacted`, the directory holding this database's own SSTs.
     /// Precomputed because [`Self::sst_path`] is on the read path.
     pub(crate) compacted_dir: Path,
+    /// Deterministic 64-bit hash of [`Self::compacted_dir`] for block-cache scoping.
+    compacted_dir_hash: u64,
     /// The `compacted` directory of the database owning each external SST.
     external_compacted_dirs: HashMap<SsTableId, Path>,
+    /// Precomputed deterministic 64-bit hashes of each external SST's owning
+    /// `compacted` directory so cloned/split siblings share cached SST entries.
+    external_compacted_hashes: HashMap<SsTableId, u64>,
 }
 
 impl PathResolver {
@@ -59,13 +66,48 @@ impl PathResolver {
         external_ssts: HashMap<SsTableId, P>,
     ) -> Self {
         let root_path = root_path.into();
+        let compacted_dir = Self::compacted_dir_of(&root_path);
+        let compacted_dir_hash = Self::hash_compacted_dir(&compacted_dir);
+        let external_compacted_dirs: HashMap<SsTableId, Path> = external_ssts
+            .into_iter()
+            .map(|(k, v)| (k, Self::compacted_dir_of(&v.into())))
+            .collect();
+        let external_compacted_hashes = external_compacted_dirs
+            .iter()
+            .map(|(k, dir)| (*k, Self::hash_compacted_dir(dir)))
+            .collect();
         Self {
-            compacted_dir: Self::compacted_dir_of(&root_path),
-            external_compacted_dirs: external_ssts
-                .into_iter()
-                .map(|(k, v)| (k, Self::compacted_dir_of(&v.into())))
-                .collect(),
+            compacted_dir,
+            compacted_dir_hash,
+            external_compacted_dirs,
+            external_compacted_hashes,
             root_path,
+        }
+    }
+
+    fn hash_compacted_dir(dir: &Path) -> u64 {
+        let mut hasher = SipHasher13::new_with_keys(0x6361_6972_6e66_6c6f, 0x7773_7374_6361_6368);
+        dir.as_ref().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub(crate) fn own_compacted_scope_id(&self) -> u64 {
+        self.compacted_dir_hash
+    }
+
+    /// Returns a deterministic cache scope id keyed by the SST's origin
+    /// `compacted` directory (`<origin_root>/compacted`). Cloned children and
+    /// split siblings resolve borrowed SSTs to the same origin directory and
+    /// therefore share cached blocks, while unrelated databases at different
+    /// paths never collide even when seeded identically.
+    pub(crate) fn compacted_scope_id(&self, table_id: &SsTableId) -> u64 {
+        if self.external_compacted_hashes.is_empty() {
+            self.compacted_dir_hash
+        } else {
+            self.external_compacted_hashes
+                .get(table_id)
+                .copied()
+                .unwrap_or(self.compacted_dir_hash)
         }
     }
 

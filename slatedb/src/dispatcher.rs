@@ -157,6 +157,8 @@ pub(crate) struct MessageTickerDef<T: Send> {
     /// The jitter range, as a fraction of the interval.
     /// Each tick waits a uniform random duration in `[interval * (1 - jitter.0), interval * (1 + jitter.0)]`.
     pub(crate) jitter: Option<(f64, Arc<DbRand>)>,
+    /// Optional delay waited once before the first tick fires.
+    pub(crate) initial_delay: Option<Duration>,
 }
 
 impl<T: Send> MessageTickerDef<T> {
@@ -166,6 +168,7 @@ impl<T: Send> MessageTickerDef<T> {
             interval,
             factory,
             jitter: None,
+            initial_delay: None,
         }
     }
 
@@ -174,6 +177,12 @@ impl<T: Send> MessageTickerDef<T> {
     /// [`MessageTickerDef`] for details.
     pub(crate) fn with_jitter(mut self, spread: f64, rand: Arc<DbRand>) -> Self {
         self.jitter = Some((spread, rand));
+        self
+    }
+
+    /// Delays the first tick by `delay` before starting the regular interval.
+    pub(crate) fn with_initial_delay(mut self, delay: Duration) -> Self {
+        self.initial_delay = Some(delay);
         self
     }
 }
@@ -289,7 +298,7 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
                 if let Some(ref jitter) = def.jitter {
                     ticker.with_jitter(jitter.0, jitter.1.clone());
                 }
-                MessageDispatcherTicker::new(ticker, def)
+                MessageDispatcherTicker::new(ticker, def, self.clock.clone())
             })
             .collect::<Vec<_>>();
         let mut ticker_futures: FuturesUnordered<_> =
@@ -408,6 +417,8 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
 struct MessageDispatcherTicker<'a, T: Send> {
     inner: SystemClockTicker<'a>,
     def: MessageTickerDef<T>,
+    clock: Arc<dyn SystemClock>,
+    pending_initial_delay: Option<Duration>,
 }
 
 impl<'a, T: Send> MessageDispatcherTicker<'a, T> {
@@ -423,8 +434,18 @@ impl<'a, T: Send> MessageDispatcherTicker<'a, T> {
     /// ## Returns
     ///
     /// The new [MessageDispatcherTicker].
-    fn new(inner: SystemClockTicker<'a>, def: MessageTickerDef<T>) -> Self {
-        Self { inner, def }
+    fn new(
+        inner: SystemClockTicker<'a>,
+        def: MessageTickerDef<T>,
+        clock: Arc<dyn SystemClock>,
+    ) -> Self {
+        let pending_initial_delay = def.initial_delay;
+        Self {
+            inner,
+            def,
+            clock,
+            pending_initial_delay,
+        }
     }
 
     /// Returns a [Future] that resolves when the ticker ticks, and returns the message
@@ -440,7 +461,13 @@ impl<'a, T: Send> MessageDispatcherTicker<'a, T> {
     /// A [Future] that resolves when the ticker ticks.
     fn tick(&mut self) -> Pin<Box<dyn Future<Output = (T, &mut Self)> + Send + '_>> {
         let message = (self.def.factory)();
+        let initial_delay = self.pending_initial_delay.take();
         Box::pin(async move {
+            if let Some(delay) = initial_delay {
+                if !delay.is_zero() {
+                    self.clock.sleep(delay).await;
+                }
+            }
             self.inner.tick().await;
             (message, self)
         })

@@ -286,6 +286,7 @@ mod tests {
             ));
             let gc_opts = GarbageCollectorOptions {
                 idle_skip_max: None,
+                initial_delay: None,
                 manifest_options: None,
                 wal_options: Some(GarbageCollectorDirectoryOptions {
                     min_age: Duration::ZERO,

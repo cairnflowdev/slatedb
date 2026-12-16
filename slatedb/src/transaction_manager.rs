@@ -232,6 +232,24 @@ impl TransactionManager {
         inner.oracle.advance_committed_seq(committed_seq);
     }
 
+    /// Commit a non-transactional write batch and advance the visible committed sequence.
+    ///
+    /// Fast path: when no explicit transactions are active, takes a shared read lock
+    /// (serialized with [`Self::new_transaction`]'s write lock so no concurrent transaction
+    /// can miss conflict tracking) and advances `committed_seq` without allocating a
+    /// `HashSet<Bytes>` of batch keys.
+    pub(crate) fn commit_write_batch(&self, batch: &crate::WriteBatch, committed_seq: u64) {
+        {
+            let inner = self.inner.read();
+            if inner.active_txns.is_empty() {
+                inner.oracle.advance_committed_seq(committed_seq);
+                return;
+            }
+        }
+        let write_keys = batch.keys();
+        self.track_recent_committed_write_batch(&write_keys, committed_seq);
+    }
+
     /// Track a write batch for conflict detection. This is used for regular write operations
     /// that are not part of an explicit transaction but still need to be tracked for conflict
     /// detection with concurrent transactions.

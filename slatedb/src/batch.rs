@@ -265,6 +265,13 @@ impl WriteBatch {
         self.assert_kv(&key, &[]);
 
         let key = Bytes::copy_from_slice(key.as_ref());
+        self.delete_bytes(key);
+    }
+
+    /// Delete a key-value pair into the batch without copying an already-owned `Bytes` key.
+    /// Keys must not be empty.
+    pub fn delete_bytes(&mut self, key: Bytes) {
+        self.assert_kv(&key, &[]);
 
         // delete will overwrite the existing key so we can safely
         // remove all previous entries.

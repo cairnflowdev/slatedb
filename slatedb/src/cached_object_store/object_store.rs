@@ -342,6 +342,48 @@ impl CachedObjectStore {
         })
     }
 
+    /// Serves a GET from the local disk cache only if the head and every requested
+    /// part are already present on disk. On any miss or cache I/O error, falls back
+    /// directly to upstream without populating the disk cache.
+    async fn probe_get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let entry = self.cache_storage.entry(location, self.part_size_bytes);
+        let Ok(Some((meta, attributes))) = entry.read_head().await else {
+            return self.object_store.get_opts(location, options).await;
+        };
+        let range = match self.canonicalize_range(options.range.clone(), meta.size) {
+            Ok(r) => r,
+            Err(_) => return self.object_store.get_opts(location, options).await,
+        };
+        let parts = self.split_range_into_parts(range.clone());
+        let mut chunks = Vec::with_capacity(parts.len());
+        for (part_id, range_in_part) in parts {
+            self.stats.object_store_cache_part_access.increment(1);
+            match entry.read_part(part_id, range_in_part).await {
+                Ok(Some(bytes)) => {
+                    chunks.push(bytes);
+                }
+                _ => {
+                    return self.object_store.get_opts(location, options).await;
+                }
+            }
+        }
+        self.stats
+            .object_store_cache_part_hits
+            .increment(chunks.len() as u64);
+        let result_stream = stream::iter(chunks.into_iter().map(Ok)).boxed();
+        Ok(GetResult {
+            meta,
+            range,
+            attributes,
+            payload: GetResultPayload::Stream(result_stream),
+            extensions: Extensions::new(),
+        })
+    }
+
     async fn cached_put_opts(
         &self,
         location: &Path,
@@ -883,6 +925,7 @@ impl ObjectStore for CachedObjectStore {
         match self.get_policy.get_action(tag.as_ref()) {
             GetAction::Bypass => self.object_store.get_opts(location, options).await,
             GetAction::Refetch => self.cached_get_opts(location, options, true).await,
+            GetAction::Probe => self.probe_get_opts(location, options).await,
             GetAction::ReadThrough => self.cached_get_opts(location, options, false).await,
         }
     }

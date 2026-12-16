@@ -831,10 +831,6 @@ impl Compactions {
         self.core.recent_compactions.get(compaction_id)
     }
 
-    pub(crate) fn get_mut(&mut self, compaction_id: &Ulid) -> Option<&mut Compaction> {
-        self.core.recent_compactions.get_mut(compaction_id)
-    }
-
     /// Returns true if the specified compaction id is being tracked.
     #[cfg(test)]
     pub(crate) fn contains(&self, compaction_id: &Ulid) -> bool {
@@ -1156,6 +1152,21 @@ impl CompactorState {
         Ok(())
     }
 
+    /// Inserts an already-running local fast-path compaction spilled to `.compactions`
+    /// for external GC safety (Shield 4).
+    ///
+    /// Unlike [`Self::add_compaction`], this bypasses the `Submitted` destination-collision
+    /// check: an external `Submitted` job targeting the same `dst` is already deferred by
+    /// `destination_claimed_anywhere` until this running local job finishes, and refusing
+    /// the insert would lose the older job's GC start watermark.
+    pub(crate) fn insert_spilled_compaction(&mut self, compaction: Compaction) {
+        self.compactions
+            .value
+            .core
+            .recent_compactions
+            .insert(compaction.id(), compaction);
+    }
+
     /// Whether a job that a worker owns or can claim writes sorted run `dst`.
     /// These are the `Scheduled`, `Running` and `Compacted` entries. `ignore`
     /// leaves out entries by id (the entry under check, for example).
@@ -1192,6 +1203,87 @@ impl CompactorState {
         }
     }
 
+    /// Applies the manifest transformation of a finished tiered compaction without
+    /// modifying the `.compactions` ledger. Returns `false` if the target segment was
+    /// removed before completion.
+    pub(crate) fn apply_compaction_output(
+        &mut self,
+        compaction_id: Ulid,
+        spec: &CompactionSpec,
+        output_sr: SortedRun,
+    ) -> bool {
+        let mut db_state = self.db_state().clone();
+        info!("finished compaction [spec={}]", spec);
+        // Tiered finish path; drain specs are completed via
+        // `finish_drain_compaction` and never reach here.
+        let dst = spec
+            .destination()
+            .expect("finish_compaction with output SR called on a non-tiered spec");
+        let segment = spec.segment().clone();
+        // reconstruct l0
+        let compaction_l0s: HashSet<Ulid> = spec
+            .sources()
+            .iter()
+            .filter_map(|id| id.maybe_unwrap_sst_view())
+            .collect();
+        let compaction_srs: HashSet<u32> = spec
+            .sources()
+            .iter()
+            .chain(std::iter::once(&SourceId::SortedRun(dst)))
+            .filter_map(|id| id.maybe_unwrap_sorted_run())
+            .collect();
+        assert!(!spec.sources().is_empty(), "illegal: empty compaction spec");
+
+        let Some(tree) = db_state.tree_for_segment_mut(&segment) else {
+            error!(
+                "finish_compaction: target segment missing [segment={:?}, compaction_id={}]",
+                segment, compaction_id
+            );
+            return false;
+        };
+
+        let new_l0: VecDeque<SsTableView> = tree
+            .l0
+            .iter()
+            .filter(|l0| !compaction_l0s.contains(&l0.id))
+            .cloned()
+            .collect();
+        let mut new_compacted = Vec::new();
+        let mut inserted = false;
+        for compacted in tree.compacted.iter() {
+            if !inserted && output_sr.id >= compacted.id {
+                new_compacted.push(output_sr.clone());
+                inserted = true;
+            }
+            if !compaction_srs.contains(&compacted.id) {
+                new_compacted.push(compacted.clone());
+            }
+        }
+        if !inserted {
+            new_compacted.push(output_sr);
+        }
+        Self::assert_compacted_srs_in_id_order(&new_compacted);
+        // The watermark covers this L0 and all older L0s. Walk from
+        // oldest to newest and stop at the first uncompacted L0 so the
+        // writer does not discard it when merging.
+        let newest_compacted_l0 = tree
+            .l0
+            .iter()
+            .rev()
+            .take_while(|v| compaction_l0s.contains(&v.id))
+            .last()
+            .map(|v| (v.id, v.sst.id.value()));
+        if let Some((view_id, sst_id)) = newest_compacted_l0 {
+            tree.last_compacted_l0_sst_view_id = Some(view_id);
+            tree.last_compacted_l0_sst_id = Some(sst_id);
+        }
+        tree.l0 = new_l0;
+        tree.compacted = new_compacted;
+        self.manifest.value.core = db_state;
+        self.manifest.value.prune_external_sst_ids();
+        true
+    }
+
     /// Applies the effects of a finished compaction to the in-memory manifest.
     ///
     /// This removes compacted L0 SSTs and source SRs from the spec's target segment tree
@@ -1199,89 +1291,26 @@ impl CompactorState {
     /// updates `last_compacted_l0_*`, and marks the compaction finished (retaining the most
     /// recent finished compaction for GC; see #1044).
     pub(crate) fn finish_compaction(&mut self, compaction_id: Ulid, output_sr: SortedRun) {
-        let mut db_state = self.db_state().clone();
-        if let Some(compaction) = self.compactions.value.get_mut(&compaction_id) {
-            let spec = compaction.spec();
-            info!("finished compaction [spec={}]", spec);
-            // Tiered finish path; drain specs are completed via
-            // `finish_drain_compaction` and never reach here.
-            let dst = spec
-                .destination()
-                .expect("finish_compaction with output SR called on a non-tiered spec");
-            let segment = spec.segment().clone();
-            // reconstruct l0
-            let compaction_l0s: HashSet<Ulid> = spec
-                .sources()
-                .iter()
-                .filter_map(|id| id.maybe_unwrap_sst_view())
-                .collect();
-            let compaction_srs: HashSet<u32> = spec
-                .sources()
-                .iter()
-                .chain(std::iter::once(&SourceId::SortedRun(dst)))
-                .filter_map(|id| id.maybe_unwrap_sorted_run())
-                .collect();
-            assert!(!spec.sources().is_empty(), "illegal: empty compaction spec");
-
-            let Some(tree) = db_state.tree_for_segment_mut(&segment) else {
-                error!(
-                    "finish_compaction: target segment missing [segment={:?}, compaction_id={}]",
-                    segment, compaction_id
-                );
-                // Segment was dropped between submission and finish; the
-                // output is discarded. Mark the compaction terminal so it
-                // doesn't linger as Active.
-                self.update_compaction(&compaction_id, |c| {
-                    c.set_status(CompactionStatus::Failed);
-                });
-                return;
-            };
-
-            let new_l0: VecDeque<SsTableView> = tree
-                .l0
-                .iter()
-                .filter(|l0| !compaction_l0s.contains(&l0.id))
-                .cloned()
-                .collect();
-            let mut new_compacted = Vec::new();
-            let mut inserted = false;
-            for compacted in tree.compacted.iter() {
-                if !inserted && output_sr.id >= compacted.id {
-                    new_compacted.push(output_sr.clone());
-                    inserted = true;
-                }
-                if !compaction_srs.contains(&compacted.id) {
-                    new_compacted.push(compacted.clone());
-                }
-            }
-            if !inserted {
-                new_compacted.push(output_sr);
-            }
-            Self::assert_compacted_srs_in_id_order(&new_compacted);
-            // The watermark covers this L0 and all older L0s. Walk from
-            // oldest to newest and stop at the first uncompacted L0 so the
-            // writer does not discard it when merging.
-            let newest_compacted_l0 = tree
-                .l0
-                .iter()
-                .rev()
-                .take_while(|v| compaction_l0s.contains(&v.id))
-                .last()
-                .map(|v| (v.id, v.sst.id.value()));
-            if let Some((view_id, sst_id)) = newest_compacted_l0 {
-                tree.last_compacted_l0_sst_view_id = Some(view_id);
-                tree.last_compacted_l0_sst_id = Some(sst_id);
-            }
-            tree.l0 = new_l0;
-            tree.compacted = new_compacted;
-            self.manifest.value.core = db_state;
-            self.manifest.value.prune_external_sst_ids();
-            self.update_compaction(&compaction_id, |c| {
-                c.set_status(CompactionStatus::Completed);
-            });
-        } else {
+        let Some(spec) = self
+            .compactions
+            .value
+            .get(&compaction_id)
+            .map(|c| c.spec().clone())
+        else {
             error!("compaction not found [compaction_id={}]", compaction_id);
-        }
+            return;
+        };
+        let status = if self.apply_compaction_output(compaction_id, &spec, output_sr) {
+            CompactionStatus::Completed
+        } else {
+            // Segment was dropped between submission and finish; the
+            // output is discarded. Mark the compaction terminal so it
+            // doesn't linger as Active.
+            CompactionStatus::Failed
+        };
+        self.update_compaction(&compaction_id, |c| {
+            c.set_status(status);
+        });
     }
 
     /// Applies the effects of a finished drain compaction to the in-memory
