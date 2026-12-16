@@ -326,6 +326,10 @@ struct LocalJob {
     spilled: bool,
 }
 
+/// Maximum consecutive fast retries (on 10s `LogStats` ticks) after a transient
+/// external compaction failure before falling back to `PollManifest`/`ExternalWake`.
+const MAX_EMBEDDED_EXTERNAL_RETRIES: u8 = 3;
+
 struct EmbeddedFastPath {
     worker_id: String,
     executor: Arc<dyn CompactionExecutor + Send + Sync>,
@@ -335,8 +339,9 @@ struct EmbeddedFastPath {
     external_running: HashSet<Ulid>,
     /// Set when an external compaction job fails transiently and is returned to
     /// `Scheduled`, so the next 10s `LogStats` tick retries it without waiting for
-    /// a long `PollManifest` interval.
+    /// a long `PollManifest` interval (bounded by [`MAX_EMBEDDED_EXTERNAL_RETRIES`]).
     external_retry_pending: bool,
+    external_retry_count: u8,
 }
 
 impl EmbeddedFastPath {
@@ -735,7 +740,13 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
                     .as_mut()
                     .is_some_and(|e| std::mem::take(&mut e.external_retry_pending));
                 if retry_external {
-                    self.maybe_validate_submitted_compactions().await?;
+                    if let Err(e) = self.maybe_validate_submitted_compactions().await {
+                        error!(
+                            "fast retry of scheduled external compaction failed on LogStats tick \
+                             (keeping compactor alive) [error={:?}]",
+                            e
+                        );
+                    }
                 }
             }
             CompactorMessage::L0Flushed => {
@@ -750,6 +761,10 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
                 }
             }
             CompactorMessage::PollManifest | CompactorMessage::ExternalWake => {
+                if let Some(embedded) = self.embedded.as_mut() {
+                    embedded.external_retry_count = 0;
+                    embedded.external_retry_pending = false;
+                }
                 self.handle_ticker().await?
             }
             CompactorMessage::Executor(msg) => self.handle_executor_message(msg).await?,
@@ -799,6 +814,7 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
             embedded.sync_watermark();
             let external: Vec<Ulid> = embedded.external_running.drain().collect();
             embedded.external_retry_pending = false;
+            embedded.external_retry_count = 0;
             let mut dirty = false;
             for id in spilled_local {
                 self.state_mut().update_compaction(&id, |c| {
@@ -886,6 +902,7 @@ impl CompactorEventHandler {
             local_jobs: BTreeMap::new(),
             external_running: HashSet::new(),
             external_retry_pending: false,
+            external_retry_count: 0,
         });
         (self, state)
     }
@@ -2161,6 +2178,10 @@ impl CompactorEventHandler {
                         .set(self.system_clock.now().timestamp());
                 }
                 self.state_writer.write_compactions_safely().await?;
+                if let Some(embedded) = self.embedded.as_mut() {
+                    embedded.external_retry_count = 0;
+                    embedded.external_retry_pending = false;
+                }
                 self.maybe_schedule_compactions().await?;
                 self.maybe_validate_submitted_compactions().await?;
             }
@@ -2172,7 +2193,10 @@ impl CompactorEventHandler {
                 });
                 self.state_writer.write_compactions_safely().await?;
                 if let Some(embedded) = self.embedded.as_mut() {
-                    embedded.external_retry_pending = true;
+                    if embedded.external_retry_count < MAX_EMBEDDED_EXTERNAL_RETRIES {
+                        embedded.external_retry_count += 1;
+                        embedded.external_retry_pending = true;
+                    }
                 }
             }
         }

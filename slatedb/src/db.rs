@@ -12659,6 +12659,7 @@ mod tests {
         let parent = Db::builder("/tmp/split_cache_parent", object_store.clone())
             .with_settings(test_db_options(0, 1024, None))
             .with_db_cache(shared_cache.clone(), 0)
+            .with_shared_clone_cache(true)
             .build()
             .await
             .unwrap();
@@ -12698,6 +12699,7 @@ mod tests {
         let left = Db::builder("/tmp/split_cache_left", object_store.clone())
             .with_settings(test_db_options(0, 1024, None))
             .with_db_cache(shared_cache.clone(), 1)
+            .with_shared_clone_cache(true)
             .with_metrics_recorder(rec_l.clone())
             .build()
             .await
@@ -12706,6 +12708,7 @@ mod tests {
         let right = Db::builder("/tmp/split_cache_right", object_store.clone())
             .with_settings(test_db_options(0, 1024, None))
             .with_db_cache(shared_cache.clone(), 2)
+            .with_shared_clone_cache(true)
             .with_metrics_recorder(rec_r.clone())
             .build()
             .await
