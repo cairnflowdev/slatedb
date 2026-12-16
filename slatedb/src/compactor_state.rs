@@ -1152,6 +1152,21 @@ impl CompactorState {
         Ok(())
     }
 
+    /// Inserts an already-running local fast-path compaction spilled to `.compactions`
+    /// for external GC safety (Shield 4).
+    ///
+    /// Unlike [`Self::add_compaction`], this bypasses the `Submitted` destination-collision
+    /// check: an external `Submitted` job targeting the same `dst` is already deferred by
+    /// `destination_claimed_anywhere` until this running local job finishes, and refusing
+    /// the insert would lose the older job's GC start watermark.
+    pub(crate) fn insert_spilled_compaction(&mut self, compaction: Compaction) {
+        self.compactions
+            .value
+            .core
+            .recent_compactions
+            .insert(compaction.id(), compaction);
+    }
+
     /// Whether a job that a worker owns or can claim writes sorted run `dst`.
     /// These are the `Scheduled`, `Running` and `Compacted` entries. `ignore`
     /// leaves out entries by id (the entry under check, for example).

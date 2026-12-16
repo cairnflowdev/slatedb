@@ -148,22 +148,12 @@ struct PassMark {
 }
 
 impl IdleSkip {
-    /// Returns true if the pass for `task` can be skipped at `now`. Records
-    /// the pass otherwise.
-    fn skip(&mut self, task: GcMessage, now: DateTime<Utc>) -> bool {
-        let (manifest_id, expired) = {
-            let status = self.status.borrow();
-            let manifest = &status.current_manifest;
-            let expired: HashSet<uuid::Uuid> = manifest
-                .manifest
-                .core
-                .checkpoints
-                .iter()
-                .filter(|c| c.expire_time.is_some_and(|t| t <= now))
-                .map(|c| c.id)
-                .collect();
-            (manifest.id, expired)
-        };
+    /// Returns true if the pass for `task` can be skipped at `now`.
+    /// Call [`Self::record`] only after the pass completes without error so a
+    /// transient failure on Pass 1 (especially when `initial_delay >= settle`)
+    /// is never mistaken for a settled pass and suppressed for `max_skip`.
+    fn should_skip(&self, task: GcMessage, now: DateTime<Utc>) -> bool {
+        let (manifest_id, expired) = self.snapshot(now);
         let elapsed = |since: DateTime<Utc>| (now - since).to_std().unwrap_or(Duration::ZERO);
         if let Some(mark) = self.last.get(&task) {
             let changed = manifest_id != mark.manifest_id;
@@ -177,6 +167,11 @@ impl IdleSkip {
                 return true;
             }
         }
+        false
+    }
+
+    fn record(&mut self, task: GcMessage, now: DateTime<Utc>) {
+        let (manifest_id, expired) = self.snapshot(now);
         let changed_at = match self.last.get(&task) {
             Some(mark) if mark.manifest_id == manifest_id => mark.changed_at,
             None if manifest_id == self.open_manifest_id => self.opened_at,
@@ -191,7 +186,20 @@ impl IdleSkip {
                 expired,
             },
         );
-        false
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>) -> (u64, HashSet<uuid::Uuid>) {
+        let status = self.status.borrow();
+        let manifest = &status.current_manifest;
+        let expired: HashSet<uuid::Uuid> = manifest
+            .manifest
+            .core
+            .checkpoints
+            .iter()
+            .filter(|c| c.expire_time.is_some_and(|t| t <= now))
+            .map(|c| c.id)
+            .collect();
+        (manifest.id, expired)
     }
 }
 
@@ -271,59 +279,62 @@ impl MessageHandler<GcMessage> for GarbageCollector {
 
     async fn handle(&mut self, message: GcMessage) -> Result<(), SlateDBError> {
         let now = self.system_clock.now();
-        if let Some(idle) = self.idle_skip.as_mut() {
-            if idle.skip(message, now) {
+        if let Some(idle) = self.idle_skip.as_ref() {
+            if idle.should_skip(message, now) {
                 debug!(
                     "skipping garbage collection pass of an unchanged database [task={message:?}]"
                 );
                 return Ok(());
             }
         }
-        match message {
-            GcMessage::Cycle => {
-                self.run_gc_cycle().await;
-            }
+        let succeeded = match message {
+            GcMessage::Cycle => self.run_gc_cycle().await,
             GcMessage::Manifest => {
                 let task = self
                     .manifest_gc_task
                     .as_ref()
                     .expect("got manifest tick with unconfigured manifest task");
-                self.run_gc_task(task).await;
+                self.run_gc_task(task).await
             }
             GcMessage::Wal => {
                 let task = self
                     .wal_gc_task
                     .as_ref()
                     .expect("got wal tick with unconfigured wal task");
-                self.run_gc_task(task).await;
+                self.run_gc_task(task).await
             }
             GcMessage::WalFence => {
                 let task = self
                     .wal_fence_gc_task
                     .as_ref()
                     .expect("got wal fence tick with unconfigured wal fence task");
-                self.run_gc_task(task).await;
+                self.run_gc_task(task).await
             }
             GcMessage::Compacted => {
                 let task = self
                     .compacted_gc_task
                     .as_ref()
                     .expect("got compacted tick with unconfigured compacted task");
-                self.run_gc_task(task).await;
+                self.run_gc_task(task).await
             }
             GcMessage::Compactions => {
                 let task = self
                     .compactions_gc_task
                     .as_ref()
                     .expect("got compactions tick with unconfigured compactions task");
-                self.run_gc_task(task).await;
+                self.run_gc_task(task).await
             }
             GcMessage::Detach => {
                 let task = self
                     .detach_gc_task
                     .as_ref()
                     .expect("got detach tick with unconfigured detach task");
-                self.run_gc_task(task).await;
+                self.run_gc_task(task).await
+            }
+        };
+        if succeeded {
+            if let Some(idle) = self.idle_skip.as_mut() {
+                idle.record(message, now);
             }
         }
         Ok(())
@@ -517,7 +528,10 @@ impl GarbageCollector {
 
     /// Runs all configured GC tasks in one cycle, sharing a single expired-checkpoint
     /// sweep and latest manifest read across WAL and detach tasks.
-    async fn run_gc_cycle(&self) {
+    ///
+    /// Returns `true` when every configured task succeeded so [`IdleSkip`] only marks
+    /// the pass settled after a clean run.
+    async fn run_gc_cycle(&self) -> bool {
         let stored_manifest = match self.remove_expired_checkpoints().await {
             Ok(m) => m,
             Err(e) => {
@@ -525,11 +539,12 @@ impl GarbageCollector {
                     "error removing expired checkpoints [resource=cycle, error={:?}]",
                     e,
                 );
-                return;
+                return false;
             }
         };
         let manifest_id = stored_manifest.id();
         let manifest_snapshot = stored_manifest.manifest().clone();
+        let mut all_ok = true;
 
         if let Some(task) = &self.manifest_gc_task {
             if let Err(e) = task.collect(self.system_clock.now()).await {
@@ -538,6 +553,7 @@ impl GarbageCollector {
                     task.resource(),
                     e,
                 );
+                all_ok = false;
             }
         }
         if let Some(task) = &self.wal_gc_task {
@@ -550,6 +566,7 @@ impl GarbageCollector {
                     task.resource(),
                     e,
                 );
+                all_ok = false;
             }
         }
         if let Some(task) = &self.wal_fence_gc_task {
@@ -562,6 +579,7 @@ impl GarbageCollector {
                     task.resource(),
                     e,
                 );
+                all_ok = false;
             }
         }
         if let Some(task) = &self.compacted_gc_task {
@@ -571,6 +589,7 @@ impl GarbageCollector {
                     task.resource(),
                     e,
                 );
+                all_ok = false;
             }
         }
         if let Some(task) = &self.compactions_gc_task {
@@ -580,6 +599,7 @@ impl GarbageCollector {
                     task.resource(),
                     e,
                 );
+                all_ok = false;
             }
         }
         if let Some(task) = &self.detach_gc_task {
@@ -589,13 +609,14 @@ impl GarbageCollector {
                     task.resource(),
                     e,
                 );
+                all_ok = false;
             }
         }
+        all_ok
     }
 
-    /// Lets the collector skip passes while the database of this process
-    /// does not change. Has no effect unless
-    /// [`GarbageCollectorOptions::idle_skip_max`] is set.
+    /// Attaches the in-process embedded compaction watermark so compacted SST GC
+    /// never deletes outputs of in-memory local compactions (Shield 2).
     pub(crate) fn with_embedded_compaction_state(
         mut self,
         state: Option<Arc<EmbeddedCompactionState>>,
@@ -606,6 +627,9 @@ impl GarbageCollector {
         self
     }
 
+    /// Lets the collector skip passes while the database of this process
+    /// does not change. Has no effect unless
+    /// [`GarbageCollectorOptions::idle_skip_max`] is set.
     pub(crate) fn with_db_status(
         mut self,
         status: tokio::sync::watch::Receiver<crate::db_status::DbStatus>,
@@ -640,19 +664,23 @@ impl GarbageCollector {
     }
 
     #[instrument(level = "debug", skip_all, fields(resource = task.resource()))]
-    async fn run_gc_task<T: GcTask + std::fmt::Debug>(&self, task: &T) {
+    async fn run_gc_task<T: GcTask + std::fmt::Debug>(&self, task: &T) -> bool {
         if let Err(e) = self.remove_expired_checkpoints().await {
             error!(
                 "error removing expired checkpoints [resource={}, error={:?}]",
                 task.resource(),
                 e,
             );
+            false
         } else if let Err(e) = task.collect(self.system_clock.now()).await {
             error!(
                 "error collecting garbage [resource={}, error={:?}]",
                 task.resource(),
                 e,
             );
+            false
+        } else {
+            true
         }
     }
 
@@ -3242,5 +3270,35 @@ mod idle_skip_tests {
             "Pass 2 was not skipped on an untouched idle database"
         );
         db.close().await.unwrap();
+    }
+
+    /// Regression test (P1-5): if Pass 1 fails transiently when `initial_delay >= settle`,
+    /// `IdleSkip` must NOT mark the pass settled and suppress subsequent GC passes.
+    #[test]
+    fn idle_skip_only_records_pass_after_success() {
+        use super::{GcMessage, IdleSkip};
+        use chrono::DateTime;
+        use std::collections::HashMap;
+        let mgr = crate::db_status::DbStatusManager::new(0);
+        let rx = mgr.subscribe();
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut idle = IdleSkip {
+            status: rx,
+            settle: Duration::from_secs(300),
+            max_skip: Duration::from_secs(86_400),
+            open_manifest_id: 1,
+            opened_at: t0,
+            last: HashMap::new(),
+        };
+        let t1 = t0 + chrono::Duration::seconds(600);
+        // Pass 1 fails -> `record` is NOT called.
+        assert!(!idle.should_skip(GcMessage::Cycle, t1));
+        let t2 = t1 + chrono::Duration::seconds(300);
+        // Pass 2 must STILL run (not skipped for 24h).
+        assert!(!idle.should_skip(GcMessage::Cycle, t2));
+        // Now Pass 2 succeeds -> `record` IS called; Pass 3 is skipped.
+        idle.record(GcMessage::Cycle, t2);
+        let t3 = t2 + chrono::Duration::seconds(300);
+        assert!(idle.should_skip(GcMessage::Cycle, t3));
     }
 }

@@ -333,6 +333,10 @@ struct EmbeddedFastPath {
     state: Arc<EmbeddedCompactionState>,
     local_jobs: BTreeMap<Ulid, LocalJob>,
     external_running: HashSet<Ulid>,
+    /// Set when an external compaction job fails transiently and is returned to
+    /// `Scheduled`, so the next 10s `LogStats` tick retries it without waiting for
+    /// a long `PollManifest` interval.
+    external_retry_pending: bool,
 }
 
 impl EmbeddedFastPath {
@@ -724,7 +728,16 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
 
     async fn handle(&mut self, message: CompactorMessage) -> Result<(), SlateDBError> {
         match message {
-            CompactorMessage::LogStats => self.handle_log_ticker(),
+            CompactorMessage::LogStats => {
+                self.handle_log_ticker();
+                let retry_external = self
+                    .embedded
+                    .as_mut()
+                    .is_some_and(|e| std::mem::take(&mut e.external_retry_pending));
+                if retry_external {
+                    self.maybe_validate_submitted_compactions().await?;
+                }
+            }
             CompactorMessage::L0Flushed => {
                 if self.embedded.is_some() {
                     // Fast path: the local writer just flushed L0 SSTs; only reload the
@@ -779,21 +792,36 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
     ) -> Result<(), SlateDBError> {
         if let Some(embedded) = self.embedded.as_mut() {
             embedded.executor.stop();
-            embedded.local_jobs.clear();
+            let spilled_local: Vec<Ulid> = std::mem::take(&mut embedded.local_jobs)
+                .into_iter()
+                .filter_map(|(id, job)| job.spilled.then_some(id))
+                .collect();
             embedded.sync_watermark();
             let external: Vec<Ulid> = embedded.external_running.drain().collect();
-            if !external.is_empty() {
-                for id in external {
-                    self.state_mut().update_compaction(&id, |c| {
-                        if c.running() {
-                            c.set_status(CompactionStatus::Scheduled);
-                            c.set_worker(None);
-                        }
-                    });
-                }
+            embedded.external_retry_pending = false;
+            let mut dirty = false;
+            for id in spilled_local {
+                self.state_mut().update_compaction(&id, |c| {
+                    if c.running() {
+                        c.set_status(CompactionStatus::Failed);
+                        c.set_worker(None);
+                        dirty = true;
+                    }
+                });
+            }
+            for id in external {
+                self.state_mut().update_compaction(&id, |c| {
+                    if c.running() {
+                        c.set_status(CompactionStatus::Scheduled);
+                        c.set_worker(None);
+                        dirty = true;
+                    }
+                });
+            }
+            if dirty {
                 if let Err(e) = self.state_writer.write_compactions_safely().await {
                     error!(
-                        "failed to release external compaction claims on shutdown [error={:?}]",
+                        "failed to release embedded compaction claims on shutdown [error={:?}]",
                         e
                     );
                 }
@@ -857,6 +885,7 @@ impl CompactorEventHandler {
             state: Arc::clone(&state),
             local_jobs: BTreeMap::new(),
             external_running: HashSet::new(),
+            external_retry_pending: false,
         });
         (self, state)
     }
@@ -1034,9 +1063,23 @@ impl CompactorEventHandler {
         let stale: Vec<(Ulid, Option<String>)> = self
             .state()
             .compactions_with_status(&[CompactionStatus::Running])
-            .filter(|c| match c.worker() {
-                Some(w) => now_ms.saturating_sub(w.last_heartbeat_ms) > timeout_ms,
-                None => true,
+            .filter(|c| {
+                // Jobs actively running inside this process's embedded executor never
+                // write periodic `.compactions` heartbeats; never reclaim our own live
+                // tasks (doing so would re-dispatch the same job id and panic the executor).
+                if let Some(embedded) = self.embedded.as_ref() {
+                    if embedded.local_jobs.contains_key(&c.id())
+                        || embedded.external_running.contains(&c.id())
+                        || c.worker()
+                            .is_some_and(|w| w.worker_id == embedded.worker_id)
+                    {
+                        return false;
+                    }
+                }
+                match c.worker() {
+                    Some(w) => now_ms.saturating_sub(w.last_heartbeat_ms) > timeout_ms,
+                    None => true,
+                }
             })
             .map(|c| (c.id(), c.worker().map(|w| w.worker_id.clone())))
             .collect();
@@ -1086,8 +1129,9 @@ impl CompactorEventHandler {
                 .find(|c| c.id() == *id)
                 .and_then(|c| c.spec().destination());
             let claimed = destination.is_some_and(|dst| {
-                self.state()
-                    .destination_claimed(dst, |other| other == *id || pending.contains(&other))
+                self.destination_claimed_anywhere(dst, |other| {
+                    other == *id || pending.contains(&other)
+                })
             });
             let status = if claimed {
                 info!(
@@ -2127,6 +2171,9 @@ impl CompactorEventHandler {
                     c.set_worker(None);
                 });
                 self.state_writer.write_compactions_safely().await?;
+                if let Some(embedded) = self.embedded.as_mut() {
+                    embedded.external_retry_pending = true;
+                }
             }
         }
         Ok(())
@@ -2140,31 +2187,52 @@ impl CompactorEventHandler {
             return Ok(());
         };
         let now = self.system_clock.now();
-        let to_spill: Vec<Compaction> = match self.embedded.as_mut() {
+        // RFC-0029 (`compaction_job_id_cutoff`) rejects any new `.compactions` entry whose
+        // ULID timestamp is strictly older than the current maximum job timestamp in
+        // `.compactions`. Only spill local jobs that satisfy this monotonic cutoff; any
+        // older local job (started before a newer external submission) stays tracked in
+        // `local_jobs` (`spilled = false`) so Shield 2 and scheduler accounting remain intact
+        // without failing `write_compactions_safely()`.
+        let min_allowed_ts = self
+            .state()
+            .compactions()
+            .value
+            .iter()
+            .map(|c| c.id().timestamp_ms())
+            .max()
+            .unwrap_or(0);
+        let to_spill: Vec<(Ulid, Compaction)> = match self.embedded.as_ref() {
             Some(embedded) => embedded
                 .local_jobs
-                .values_mut()
-                .filter(|j| {
-                    !j.spilled && (now - j.started_at).to_std().unwrap_or_default() >= spill_after
+                .iter()
+                .filter(|(id, j)| {
+                    !j.spilled
+                        && id.timestamp_ms() >= min_allowed_ts
+                        && (now - j.started_at).to_std().unwrap_or_default() >= spill_after
                 })
-                .map(|j| {
-                    j.spilled = true;
-                    j.compaction.clone()
-                })
+                .map(|(id, j)| (*id, j.compaction.clone()))
                 .collect(),
             None => return Ok(()),
         };
         if to_spill.is_empty() {
             return Ok(());
         }
-        for c in to_spill {
+        let ids: Vec<Ulid> = to_spill.iter().map(|(id, _)| *id).collect();
+        for (_, c) in to_spill {
             info!(
                 "spilling long-running local compaction to .compactions for external GC safety [id={}]",
                 c.id()
             );
-            let _ = self.state_mut().add_compaction(c);
+            self.state_mut().insert_spilled_compaction(c);
         }
         self.state_writer.write_compactions_safely().await?;
+        if let Some(embedded) = self.embedded.as_mut() {
+            for id in ids {
+                if let Some(job) = embedded.local_jobs.get_mut(&id) {
+                    job.spilled = true;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -9101,5 +9169,198 @@ mod tests {
             "should be reclaimed"
         );
         assert!(c.worker().is_none(), "worker should remain cleared");
+    }
+
+    /// Regression test (P0-1): an embedded fast-path coordinator never writes periodic
+    /// `.compactions` heartbeats for its own in-process running jobs, so
+    /// `reclaim_stale_workers` must NOT reclaim active `external_running` or spilled
+    /// `local_jobs` after `worker_heartbeat_timeout` elapses.
+    #[tokio::test]
+    async fn test_embedded_running_jobs_not_reclaimed_past_heartbeat_timeout() {
+        let system_clock = Arc::new(MockSystemClock::new());
+        let options = Arc::new(CompactorOptions {
+            worker_heartbeat_timeout: Duration::from_secs(30),
+            local_job_spill_after: Some(Duration::from_secs(60)),
+            embedded_fast_path: true,
+            ..compactor_options()
+        });
+        let mut fixture = CompactorEventHandlerTestFixture::new_with_clock(
+            system_clock.clone() as Arc<dyn SystemClock>,
+            options,
+        )
+        .await;
+        let (handler, _state) = fixture.handler.with_embedded_fast_path(
+            "embedded-1".to_string(),
+            fixture.real_executor.clone(),
+            fixture.real_executor_rx.clone(),
+        );
+        fixture.handler = handler;
+        fixture.handler.state_writer.refresh().await.unwrap();
+
+        let ext_id = Ulid::new();
+        let started_ms = system_clock.now().timestamp_millis() as u64;
+        let ext_compaction = Compaction::new(ext_id, CompactionSpec::new(vec![], 0))
+            .with_status(CompactionStatus::Running)
+            .with_worker(Some(WorkerSpec::new("embedded-1".to_string(), started_ms)));
+        fixture
+            .handler
+            .state_mut()
+            .insert_compaction_for_test(ext_compaction);
+        fixture
+            .handler
+            .embedded
+            .as_mut()
+            .unwrap()
+            .external_running
+            .insert(ext_id);
+        fixture
+            .handler
+            .state_writer
+            .write_compactions_safely()
+            .await
+            .unwrap();
+
+        // Advance well past the 30s heartbeat timeout.
+        system_clock.advance(Duration::from_secs(120)).await;
+        fixture
+            .handler
+            .reclaim_stale_workers()
+            .await
+            .expect("reclaim_stale_workers failed");
+
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        let c = stored.get(&ext_id).expect("external compaction missing");
+        assert_eq!(
+            c.status(),
+            CompactionStatus::Running,
+            "embedded external job must not be reclaimed while still running"
+        );
+    }
+
+    /// Regression test (P0-2 & P1-3): spilling a long-running local job succeeds even when
+    /// an external `Submitted` compaction targets the same `dst`, stays immune to stale
+    /// reclaim, and is marked `Failed` on graceful `cleanup()`.
+    #[tokio::test]
+    async fn test_embedded_local_spill_with_conflicting_submitted_and_cleanup() {
+        let system_clock = Arc::new(MockSystemClock::new());
+        let options = Arc::new(CompactorOptions {
+            worker_heartbeat_timeout: Duration::from_secs(30),
+            local_job_spill_after: Some(Duration::from_secs(60)),
+            embedded_fast_path: true,
+            ..compactor_options()
+        });
+        let mut fixture = CompactorEventHandlerTestFixture::new_with_clock(
+            system_clock.clone() as Arc<dyn SystemClock>,
+            options,
+        )
+        .await;
+        let (handler, _state) = fixture.handler.with_embedded_fast_path(
+            "embedded-1".to_string(),
+            fixture.real_executor.clone(),
+            fixture.real_executor_rx.clone(),
+        );
+        fixture.handler = handler;
+        fixture.handler.state_writer.refresh().await.unwrap();
+
+        let started_at = system_clock.now();
+        let started_ms = started_at.timestamp_millis() as u64;
+        // External `Submitted` job targeting the same destination `0` (same-ms timestamp so
+        // RFC-0029 `compaction_job_id_cutoff` permits spilling `local_id`).
+        let ext_id = Ulid::from_parts(started_ms, 1);
+        let ext_submitted = Compaction::new(ext_id, CompactionSpec::new(vec![], 0))
+            .with_status(CompactionStatus::Submitted);
+        fixture
+            .handler
+            .state_mut()
+            .add_compaction(ext_submitted)
+            .unwrap();
+        fixture
+            .handler
+            .state_writer
+            .write_compactions_safely()
+            .await
+            .unwrap();
+
+        let local_id = Ulid::from_parts(started_ms, 2);
+        let local_compaction = Compaction::new(local_id, CompactionSpec::new(vec![], 0))
+            .with_status(CompactionStatus::Running)
+            .with_worker(Some(WorkerSpec::new("embedded-1".to_string(), started_ms)));
+        fixture
+            .handler
+            .embedded
+            .as_mut()
+            .unwrap()
+            .local_jobs
+            .insert(
+                local_id,
+                LocalJob {
+                    compaction: local_compaction,
+                    started_at,
+                    spilled: false,
+                },
+            );
+
+        // Advance past both `local_job_spill_after` (60s) and `worker_heartbeat_timeout` (30s).
+        system_clock.advance(Duration::from_secs(90)).await;
+        fixture
+            .handler
+            .spill_long_running_local_jobs()
+            .await
+            .unwrap();
+
+        // Local job MUST be persisted in `.compactions` alongside the external Submitted job.
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        let spilled = stored
+            .get(&local_id)
+            .expect("spilled local job must be persisted even with Submitted dst conflict");
+        assert_eq!(spilled.status(), CompactionStatus::Running);
+        assert!(
+            fixture
+                .handler
+                .embedded
+                .as_ref()
+                .unwrap()
+                .local_jobs
+                .get(&local_id)
+                .unwrap()
+                .spilled
+        );
+
+        // Reclaim must NOT touch the spilled local job.
+        fixture.handler.reclaim_stale_workers().await.unwrap();
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        assert_eq!(
+            stored.get(&local_id).unwrap().status(),
+            CompactionStatus::Running
+        );
+
+        // Graceful shutdown cleanup must mark the spilled local job Failed (not zombie Running).
+        let empty = futures::StreamExt::boxed(futures::stream::empty());
+        fixture.handler.cleanup(empty, Ok(())).await.unwrap();
+        let stored = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .compactions;
+        assert_eq!(
+            stored.get(&local_id).unwrap().status(),
+            CompactionStatus::Failed
+        );
     }
 }

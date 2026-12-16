@@ -364,7 +364,6 @@ impl CachedObjectStore {
             self.stats.object_store_cache_part_access.increment(1);
             match entry.read_part(part_id, range_in_part).await {
                 Ok(Some(bytes)) => {
-                    self.stats.object_store_cache_part_hits.increment(1);
                     chunks.push(bytes);
                 }
                 _ => {
@@ -372,6 +371,9 @@ impl CachedObjectStore {
                 }
             }
         }
+        self.stats
+            .object_store_cache_part_hits
+            .increment(chunks.len() as u64);
         let result_stream = stream::iter(chunks.into_iter().map(Ok)).boxed();
         Ok(GetResult {
             meta,

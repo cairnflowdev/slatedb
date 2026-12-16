@@ -187,6 +187,7 @@ pub struct DbBuilder<P: Into<Path>> {
     main_object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     db_cache: Option<DbCacheAndScope>,
+    share_clone_cache: bool,
     block_cache_policy: BlockCachePolicy,
     system_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
@@ -222,6 +223,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             settings: Settings::default(),
             wal_object_store: None,
             db_cache: default_db_cache(),
+            share_clone_cache: false,
             block_cache_policy: BlockCachePolicy::default(),
             system_clock: None,
             gc_runtime: None,
@@ -320,6 +322,16 @@ impl<P: Into<Path>> DbBuilder<P> {
             Arc::new(UnownedDbCache::new(db_cache)),
             db_cache_id,
         ));
+        self
+    }
+
+    /// Shares decoded SST cache entries across clones that live in the same object store
+    /// by scoping keys by each SST's origin compacted directory rather than `db_cache_id`.
+    ///
+    /// Only enable when every database sharing `db_cache` targets the same object store
+    /// with non-overlapping root paths (so distinct buckets cannot collide on path).
+    pub fn with_shared_clone_cache(mut self, enabled: bool) -> Self {
+        self.share_clone_cache = enabled;
         self
     }
 
@@ -694,15 +706,16 @@ impl<P: Into<Path>> DbBuilder<P> {
         // Create path resolver and table store
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let db_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(
-                DbCacheWrapper::new(
-                    db_cache.cache.clone(),
-                    &recorder,
-                    system_clock.clone(),
-                    db_cache.db_cache_id,
-                )
-                .with_path_resolver(path_resolver.clone()),
-            ) as Arc<dyn DbCache>
+            let mut wrapper = DbCacheWrapper::new(
+                db_cache.cache.clone(),
+                &recorder,
+                system_clock.clone(),
+                db_cache.db_cache_id,
+            );
+            if self.share_clone_cache {
+                wrapper = wrapper.with_path_resolver(path_resolver.clone());
+            }
+            Arc::new(wrapper) as Arc<dyn DbCache>
         });
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_main_object_store.clone(),
@@ -1983,6 +1996,7 @@ pub struct DbReaderBuilder<P: Into<Path>> {
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     wal_reader: Option<Arc<dyn wal::WalReader>>,
     db_cache: Option<DbCacheAndScope>,
+    share_clone_cache: bool,
     mode: DbReaderMode,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
@@ -2004,6 +2018,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             wal_object_store: None,
             wal_reader: None,
             db_cache: default_db_cache(),
+            share_clone_cache: false,
             mode: DbReaderMode::default(),
             merge_operator: None,
             block_transformer: None,
@@ -2089,6 +2104,16 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             Arc::new(UnownedDbCache::new(db_cache)),
             db_cache_id,
         ));
+        self
+    }
+
+    /// Shares decoded SST cache entries across clones that live in the same object store
+    /// by scoping keys by each SST's origin compacted directory rather than `db_cache_id`.
+    ///
+    /// Only enable when every database sharing `db_cache` targets the same object store
+    /// with non-overlapping root paths (so distinct buckets cannot collide on path).
+    pub fn with_shared_clone_cache(mut self, enabled: bool) -> Self {
+        self.share_clone_cache = enabled;
         self
     }
 
@@ -2240,15 +2265,16 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
 
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let wrapped_cache = self.db_cache.as_ref().map(|db_cache| {
-            Arc::new(
-                DbCacheWrapper::new(
-                    db_cache.cache.clone(),
-                    &recorder,
-                    self.system_clock.clone(),
-                    db_cache.db_cache_id,
-                )
-                .with_path_resolver(path_resolver.clone()),
-            ) as Arc<dyn DbCache>
+            let mut wrapper = DbCacheWrapper::new(
+                db_cache.cache.clone(),
+                &recorder,
+                self.system_clock.clone(),
+                db_cache.db_cache_id,
+            );
+            if self.share_clone_cache {
+                wrapper = wrapper.with_path_resolver(path_resolver.clone());
+            }
+            Arc::new(wrapper) as Arc<dyn DbCache>
         });
 
         let sst_format = SsTableFormat {
