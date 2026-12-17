@@ -189,6 +189,7 @@ pub(crate) struct MemTableIteratorInner<T: RangeBounds<SequencedKey>> {
     #[not_covariant]
     inner: Range<'this, SequencedKey, T, SequencedKey, RowEntry>,
     ordering: IterationOrder,
+    max_seq: Option<u64>,
     item: Option<RowEntry>,
     /// Stack used in descending mode to re-order entries within a key group.
     /// When iterating descending, `next_back()` yields entries for the same key
@@ -272,11 +273,14 @@ impl MemTableIterator {
     }
 
     fn next_ascending(&mut self) -> Option<RowEntry> {
-        let ans = self.borrow_item().clone();
-        let next_entry = self.with_inner_mut(|inner| inner.next());
-        let cloned_next = next_entry.map(|entry| entry.value().clone());
-        self.with_item_mut(|item| *item = cloned_next);
-        ans
+        let max_seq = *self.borrow_max_seq();
+        let next_entry = self.with_inner_mut(|inner| loop {
+            match inner.next() {
+                Some(entry) if max_seq.is_some_and(|m| entry.key().seq > m) => continue,
+                other => break other.map(|entry| entry.value().clone()),
+            }
+        });
+        self.with_item_mut(|item| std::mem::replace(item, next_entry))
     }
 
     fn next_descending(&mut self) -> Option<RowEntry> {
@@ -288,7 +292,7 @@ impl MemTableIterator {
 
         // Stack is empty. The current `item` (if any) is the start of a new
         // key group. Collect all entries for this key from the SkipMap.
-        let first = self.borrow_item().clone();
+        let first = self.with_item_mut(|item| item.take());
         match first {
             Some(first) => {
                 let current_key = first.key.clone();
@@ -304,8 +308,13 @@ impl MemTableIterator {
             None => {
                 // item is None — either iterator is exhausted, or this is the
                 // priming call. Advance inner to populate item for the next call.
-                let next = self
-                    .with_inner_mut(|inner| inner.next_back().map(|entry| entry.value().clone()));
+                let max_seq = *self.borrow_max_seq();
+                let next = self.with_inner_mut(|inner| loop {
+                    match inner.next_back() {
+                        Some(entry) if max_seq.is_some_and(|m| entry.key().seq > m) => continue,
+                        other => break other.map(|entry| entry.value().clone()),
+                    }
+                });
                 self.with_item_mut(|item| *item = next);
                 None
             }
@@ -313,11 +322,16 @@ impl MemTableIterator {
     }
 
     fn fill_descending_stack(&mut self, current_key: &Bytes) {
+        let max_seq = *self.borrow_max_seq();
         loop {
-            let next = self.with_inner_mut(|inner| {
-                inner
-                    .next_back()
-                    .map(|entry| (entry.key().user_key.clone(), entry.value().clone()))
+            let next = self.with_inner_mut(|inner| loop {
+                match inner.next_back() {
+                    Some(entry) if max_seq.is_some_and(|m| entry.key().seq > m) => continue,
+                    other => {
+                        break other
+                            .map(|entry| (entry.key().user_key.clone(), entry.value().clone()))
+                    }
+                }
             });
             match next {
                 Some((key, row)) if key == *current_key => {
@@ -545,11 +559,33 @@ impl KVTable {
         self.range(range, IterationOrder::Ascending, ReadTrace::none())
     }
 
+    /// Direct point lookup returning the newest entry for `key` with
+    /// `seq <= max_seq` (or any seq if `max_seq` is `None`).
+    pub(crate) fn get_point(&self, key: &[u8], max_seq: Option<u64>) -> Option<RowEntry> {
+        let start = SequencedKey::new(Bytes::copy_from_slice(key), max_seq.unwrap_or(u64::MAX));
+        let entry = self.map.lower_bound(Bound::Included(&start))?;
+        if entry.key().user_key.as_ref() == key {
+            Some(entry.value().clone())
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn range<T: RangeBounds<Bytes>>(
         &self,
         range: T,
         ordering: IterationOrder,
         read_trace: ReadTrace,
+    ) -> MemTableIterator {
+        self.range_with_max_seq(range, ordering, read_trace, None)
+    }
+
+    pub(crate) fn range_with_max_seq<T: RangeBounds<Bytes>>(
+        &self,
+        range: T,
+        ordering: IterationOrder,
+        read_trace: ReadTrace,
+        max_seq: Option<u64>,
     ) -> MemTableIterator {
         let internal_range = KVTableInternalKeyRange::from(range);
         let end_bound = internal_range.end_bound.clone();
@@ -557,6 +593,7 @@ impl KVTable {
             map: self.map.clone(),
             inner_builder: |map| map.range(internal_range),
             ordering,
+            max_seq,
             item: None,
             descending_stack: Vec::new(),
             read_trace,
@@ -1331,5 +1368,103 @@ mod tests {
             result,
             Err(SlateDBError::SeekNotSupportedForDescendingScan)
         ));
+    }
+
+    #[test]
+    fn test_memtable_get_point_respects_max_seq_and_tombstones() {
+        let table = WritableKVTable::new();
+        table.put(RowEntry::new_value(b"k1", b"v1", 2));
+        table.put(RowEntry::new_value(b"k1", b"v2", 5));
+        table.put(RowEntry::new_tombstone(b"k1", 8));
+        table.put(RowEntry::new_value(b"k2", b"only", 4));
+
+        // Unbounded returns newest entry (tombstone at seq 8).
+        assert_eq!(
+            table.table().get_point(b"k1", None),
+            Some(RowEntry::new_tombstone(b"k1", 8))
+        );
+        // max_seq = 8 sees tombstone; max_seq = 7 sees v2; max_seq = 4 sees v1; max_seq = 1 misses.
+        assert_eq!(
+            table.table().get_point(b"k1", Some(8)),
+            Some(RowEntry::new_tombstone(b"k1", 8))
+        );
+        assert_eq!(
+            table.table().get_point(b"k1", Some(7)),
+            Some(RowEntry::new_value(b"k1", b"v2", 5))
+        );
+        assert_eq!(
+            table.table().get_point(b"k1", Some(4)),
+            Some(RowEntry::new_value(b"k1", b"v1", 2))
+        );
+        assert_eq!(table.table().get_point(b"k1", Some(1)), None);
+
+        // Missing keys and keys above max_seq return None without bleeding into neighbor keys.
+        assert_eq!(table.table().get_point(b"k0", None), None);
+        assert_eq!(table.table().get_point(b"k1a", None), None);
+        assert_eq!(table.table().get_point(b"k2", Some(3)), None);
+        assert_eq!(
+            table.table().get_point(b"k2", Some(4)),
+            Some(RowEntry::new_value(b"k2", b"only", 4))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_memtable_range_with_max_seq_ascending_descending_and_seek() {
+        let table = WritableKVTable::new();
+        table.put(RowEntry::new_value(b"a", b"a1", 1));
+        table.put(RowEntry::new_value(b"a", b"a2", 10));
+        table.put(RowEntry::new_value(b"b", b"b_future", 12));
+        table.put(RowEntry::new_value(b"c", b"c1", 3));
+        table.put(RowEntry::new_value(b"c", b"c2", 5));
+        table.put(RowEntry::new_value(b"c", b"c3", 15));
+
+        let mut asc = table.table().range_with_max_seq(
+            ..,
+            IterationOrder::Ascending,
+            ReadTrace::none(),
+            Some(5),
+        );
+        assert_iterator(
+            &mut asc,
+            vec![
+                RowEntry::new_value(b"a", b"a1", 1),
+                RowEntry::new_value(b"c", b"c2", 5),
+                RowEntry::new_value(b"c", b"c1", 3),
+            ],
+        )
+        .await;
+
+        let mut desc = table.table().range_with_max_seq(
+            ..,
+            IterationOrder::Descending,
+            ReadTrace::none(),
+            Some(5),
+        );
+        assert_iterator(
+            &mut desc,
+            vec![
+                RowEntry::new_value(b"c", b"c2", 5),
+                RowEntry::new_value(b"c", b"c1", 3),
+                RowEntry::new_value(b"a", b"a1", 1),
+            ],
+        )
+        .await;
+
+        // Seek on ascending max_seq-filtered iterator skips entries > max_seq at the sought key.
+        let mut seek_iter = table.table().range_with_max_seq(
+            ..,
+            IterationOrder::Ascending,
+            ReadTrace::none(),
+            Some(5),
+        );
+        seek_iter.seek(b"b").await.unwrap();
+        assert_iterator(
+            &mut seek_iter,
+            vec![
+                RowEntry::new_value(b"c", b"c2", 5),
+                RowEntry::new_value(b"c", b"c1", 3),
+            ],
+        )
+        .await;
     }
 }

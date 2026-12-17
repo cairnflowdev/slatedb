@@ -13,7 +13,7 @@ use crate::read_trace::ReadTrace;
 use crate::segment_iterator::{build_segment_iter, SegmentScanContext};
 use crate::sst_iter::SstIteratorOptions;
 use crate::tablestore::TableStore;
-use crate::types::KeyValue;
+use crate::types::{KeyValue, ValueDeletable};
 use crate::{error::SlateDBError, DbIterator};
 
 use bytes::Bytes;
@@ -36,11 +36,9 @@ pub(crate) trait DbStateReader {
 struct IteratorSources {
     write_batch_iter: Option<WriteBatchIterator>,
     mem_iters: Vec<Box<dyn RowEntryIterator + 'static>>,
-    /// Single chain over the on-disk LSM state. Each segment's L0 and
-    /// sorted-run iterators are merged together inside the chain (see
-    /// `SegmentRangeIterator`); the top-level scan path treats the
-    /// chain as one merge arm alongside `mem_iters` and `write_batch_iter`.
-    segment_iter: Box<dyn RowEntryIterator + 'static>,
+    /// Single chain over the on-disk LSM state (`None` when zero SSTs exist in the selected
+    /// segments, avoiding an empty merge arm).
+    segment_iter: Option<Box<dyn RowEntryIterator + 'static>>,
 }
 
 /// Context for [`Reader::scan_with_options`].
@@ -146,22 +144,34 @@ impl Reader {
         db_state: &(dyn DbStateReader + Sync),
         order: IterationOrder,
         read_trace: ReadTrace,
+        max_seq: Option<u64>,
     ) -> Vec<Box<dyn RowEntryIterator + 'static>> {
-        let mut memtables = VecDeque::new();
-        memtables.push_back(db_state.memtable());
-        for memtable in db_state.imm_memtable() {
-            memtables.push_back(memtable.table());
+        let imm = db_state.imm_memtable();
+        let mut out = Vec::with_capacity(1 + imm.len());
+        let active = db_state.memtable();
+        if !active.is_empty() {
+            out.push(Box::new(active.range_with_max_seq(
+                range.clone(),
+                order,
+                read_trace.clone(),
+                max_seq,
+            )) as Box<dyn RowEntryIterator + 'static>);
         }
-
-        memtables
-            .iter()
-            .map(|table| {
-                Box::new(table.range(range.clone(), order, read_trace.clone()))
-                    as Box<dyn RowEntryIterator + 'static>
-            })
-            .collect()
+        for memtable in imm {
+            let t = memtable.table();
+            if !t.is_empty() {
+                out.push(Box::new(t.range_with_max_seq(
+                    range.clone(),
+                    order,
+                    read_trace.clone(),
+                    max_seq,
+                )) as Box<dyn RowEntryIterator + 'static>);
+            }
+        }
+        out
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_iterator_sources(
         &self,
         range: &BytesRange,
@@ -172,9 +182,19 @@ impl Reader {
         max_parallel: usize,
         max_seq: Option<u64>,
         read_trace: ReadTrace,
+        include_memtables: bool,
     ) -> Result<IteratorSources, SlateDBError> {
-        let mem_iters =
-            Self::build_memtable_iters(range, db_state, sst_iter_options.order, read_trace.clone());
+        let mem_iters = if include_memtables {
+            Self::build_memtable_iters(
+                range,
+                db_state,
+                sst_iter_options.order,
+                read_trace.clone(),
+                max_seq,
+            )
+        } else {
+            Vec::new()
+        };
 
         let default_seg;
         let segments: &[Segment] = match db_state.core().select_segments(range) {
@@ -185,19 +205,21 @@ impl Reader {
             }
         };
         let total_ssts: usize = segments.iter().map(|s| s.tree.total_ssts()).sum();
-        let max_parallel = total_ssts.clamp(1, max_parallel.max(1));
-
-        let context = SegmentScanContext {
-            table_store: self.table_store.clone(),
-            range: range.clone(),
-            sst_iter_options: sst_iter_options.clone(),
-            max_parallel,
-            point_lookup_stats,
-            db_stats: self.db_stats.clone(),
-            read_trace,
+        let segment_iter = if total_ssts == 0 {
+            None
+        } else {
+            let max_parallel = total_ssts.clamp(1, max_parallel.max(1));
+            let context = SegmentScanContext {
+                table_store: self.table_store.clone(),
+                range: range.clone(),
+                sst_iter_options: sst_iter_options.clone(),
+                max_parallel,
+                point_lookup_stats,
+                db_stats: self.db_stats.clone(),
+                read_trace,
+            };
+            Some(build_segment_iter(segments, context, max_seq)?)
         };
-
-        let segment_iter = build_segment_iter(segments, context, max_seq)?;
 
         Ok(IteratorSources {
             write_batch_iter,
@@ -257,6 +279,41 @@ impl Reader {
         self.db_stats.get_requests.increment(1);
         let max_seq = self.prepare_max_seq(max_seq, options.durability_filter, options.dirty);
         let key_slice = key.as_ref();
+
+        // Zero-allocation memtable fast path when no merge operator, transaction write batch,
+        // or per-layer read tracing is active.
+        let mut checked_memtables = false;
+        if self.read_merge_operator.is_none()
+            && write_batch_iter.is_none()
+            && options.tracing_options.is_none()
+        {
+            checked_memtables = true;
+            let active = db_state.memtable();
+            let hit = if !active.is_empty() {
+                active.get_point(key_slice, max_seq)
+            } else {
+                None
+            }
+            .or_else(|| {
+                for imm in db_state.imm_memtable() {
+                    let t = imm.table();
+                    if !t.is_empty() {
+                        if let Some(entry) = t.get_point(key_slice, max_seq) {
+                            return Some(entry);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(entry) = hit {
+                return match entry.value {
+                    ValueDeletable::Tombstone => Ok(None),
+                    ValueDeletable::Merge(_) => Err(SlateDBError::MergeOperatorMissing),
+                    ValueDeletable::Value(_) => Ok(Some(KeyValue::from(entry))),
+                };
+            }
+        }
+
         let range = BytesRange::from_slice(key_slice..=key_slice);
 
         let sst_iter_options = SstIteratorOptions {
@@ -280,10 +337,15 @@ impl Reader {
                 options.max_concurrent_sources,
                 max_seq,
                 read_trace.clone(),
+                !checked_memtables,
             )
             .await?;
 
-        let mut iterator = DbIterator::new(
+        if checked_memtables && segment_iter.is_none() {
+            return Ok(None);
+        }
+
+        let mut iterator = DbIterator::new_optimized(
             range,
             write_batch_iter,
             mem_iters,
@@ -378,10 +440,11 @@ impl Reader {
                 max_concurrent_sources,
                 max_seq,
                 read_trace.clone(),
+                true,
             )
             .await?;
 
-        DbIterator::new(
+        DbIterator::new_optimized(
             range,
             write_batch_iter,
             mem_iters,
@@ -2970,5 +3033,91 @@ mod tests {
             Some(Bytes::from_static(b"value"))
         );
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn point_get_memtable_fast_path_handles_hits_tombstones_merges_and_fallthrough() {
+        let mut state = TestDbState::new().await;
+        state.add_to_memtable(vec![
+            RowEntry::new_value(b"k_mem", b"v_mem", 20),
+            RowEntry::new_tombstone(b"k_del", 25),
+            RowEntry::new_merge(b"k_merge", b"m", 30),
+            RowEntry::new_value(b"k_seq", b"v_future", 50),
+        ]);
+        state.add_immutable_memtable(vec![
+            RowEntry::new_value(b"k_del", b"v_old_imm", 10),
+            RowEntry::new_value(b"k_imm", b"v_imm", 15),
+            RowEntry::new_value(b"k_seq", b"v_visible", 18),
+        ]);
+
+        let reader =
+            build_reader(&state, DbStats::new(&MetricsRecorderHelper::noop()), false).await;
+        let dirty_opts = ReadOptions::default().with_dirty(true);
+
+        // Active memtable hit.
+        let hit = reader
+            .get_key_value_with_options(b"k_mem", &dirty_opts, &state, None, None)
+            .await
+            .unwrap();
+        assert_eq!(hit.map(|kv| kv.value), Some(Bytes::from_static(b"v_mem")));
+
+        // Active memtable tombstone masks immutable memtable value.
+        let del = reader
+            .get_key_value_with_options(b"k_del", &dirty_opts, &state, None, None)
+            .await
+            .unwrap();
+        assert_eq!(del, None);
+
+        // Immutable memtable hit on active miss.
+        let imm_hit = reader
+            .get_key_value_with_options(b"k_imm", &dirty_opts, &state, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            imm_hit.map(|kv| kv.value),
+            Some(Bytes::from_static(b"v_imm"))
+        );
+
+        // Merge entry in memtable without a merge operator returns MergeOperatorMissing.
+        let merge_err = reader
+            .get_key_value_with_options(b"k_merge", &dirty_opts, &state, None, None)
+            .await;
+        assert!(matches!(merge_err, Err(SlateDBError::MergeOperatorMissing)));
+
+        // max_seq skips newer active memtable entry and hits older visible immutable entry.
+        let seq_hit = reader
+            .get_key_value_with_options(b"k_seq", &dirty_opts, &state, None, Some(20))
+            .await
+            .unwrap();
+        assert_eq!(
+            seq_hit.map(|kv| kv.value),
+            Some(Bytes::from_static(b"v_visible"))
+        );
+
+        // Complete miss with zero SSTs returns Ok(None) via short-circuit.
+        let miss = reader
+            .get_key_value_with_options(b"k_missing", &dirty_opts, &state, None, None)
+            .await
+            .unwrap();
+        assert_eq!(miss, None);
+
+        // Memtable miss falls through to L0 when SSTs exist, while memtable tombstone still masks L0.
+        state
+            .add_to_l0(vec![
+                RowEntry::new_value(b"k_del", b"v_l0_masked", 5),
+                RowEntry::new_value(b"k_l0", b"v_l0", 5),
+            ])
+            .await
+            .unwrap();
+        let l0_hit = reader
+            .get_key_value_with_options(b"k_l0", &dirty_opts, &state, None, None)
+            .await
+            .unwrap();
+        assert_eq!(l0_hit.map(|kv| kv.value), Some(Bytes::from_static(b"v_l0")));
+        let del_l0 = reader
+            .get_key_value_with_options(b"k_del", &dirty_opts, &state, None, None)
+            .await
+            .unwrap();
+        assert_eq!(del_l0, None);
     }
 }

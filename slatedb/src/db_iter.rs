@@ -8,9 +8,7 @@ use crate::iter::{EmptyIterator, IterationOrder, RowEntryIterator};
 use crate::manifest::LsmTreeState;
 use crate::mem_table::KVTable;
 use crate::merge_iterator::MergeIterator;
-use crate::merge_operator::{
-    MergeOperatorIterator, MergeOperatorRequiredIterator, MergeOperatorType,
-};
+use crate::merge_operator::{MergeOperatorIterator, MergeOperatorType};
 use crate::read_trace::{ReadTrace, SstTraceLevel};
 use crate::segment_iterator::{build_l0_point_iters, build_sr_point_iters, SegmentScanContext};
 use crate::sorted_run_iterator::SortedRunIterator;
@@ -110,14 +108,14 @@ impl GetIterator {
 
     pub(crate) fn new(
         key: Bytes,
-        write_batch_iter: Box<dyn RowEntryIterator + 'static>,
+        write_batch_iter: Option<Box<dyn RowEntryIterator + 'static>>,
         mem_iters: impl IntoIterator<Item = Box<dyn RowEntryIterator + 'static>>,
-        segment_iter: Box<dyn RowEntryIterator + 'static>,
+        segment_iter: Option<Box<dyn RowEntryIterator + 'static>>,
     ) -> Self {
-        let iters = vec![write_batch_iter]
+        let iters: Vec<Box<dyn RowEntryIterator + 'static>> = write_batch_iter
             .into_iter()
             .chain(mem_iters)
-            .chain(std::iter::once(segment_iter))
+            .chain(segment_iter)
             .collect();
 
         // Each source is in memory or is the segment chain.
@@ -214,50 +212,13 @@ impl RowEntryIterator for GetIterator {
     }
 }
 
-struct ScanIterator {
-    delegate: Box<dyn RowEntryIterator + 'static>,
-}
-
-impl ScanIterator {
-    pub(crate) fn new(
-        write_batch_iter: Box<dyn RowEntryIterator + 'static>,
-        mem_iters: impl IntoIterator<Item = Box<dyn RowEntryIterator + 'static>>,
-        segment_iter: Box<dyn RowEntryIterator + 'static>,
-        order: IterationOrder,
-    ) -> Result<Self, SlateDBError> {
-        // Three-arm top-level merge: write batch (transaction-only),
-        // memtables, and the on-disk LSM chain. The chain itself
-        // already merges each segment's L0 + sorted runs internally.
-        let iters = vec![
-            write_batch_iter,
-            Box::new(MergeIterator::new_with_order(mem_iters, order)?),
-            segment_iter,
-        ];
-
-        Ok(Self {
-            delegate: Box::new(MergeIterator::new_with_order(iters, order)?),
-        })
-    }
-}
-
-#[async_trait]
-impl RowEntryIterator for ScanIterator {
-    async fn init(&mut self) -> Result<(), SlateDBError> {
-        self.delegate.init().await
-    }
-
-    async fn next(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
-        self.delegate.next().await
-    }
-
-    async fn seek(&mut self, next_key: &[u8]) -> Result<(), SlateDBError> {
-        self.delegate.seek(next_key).await
-    }
-}
-
 pub struct DbIterator {
     range: BytesRange,
     iter: Box<dyn RowEntryIterator + 'static>,
+    /// When `true` (no merge operator configured), reject any `ValueDeletable::Merge`
+    /// entry inline in `next_entry_inner` instead of wrapping `iter` in an extra boxed
+    /// `MergeOperatorRequiredIterator`.
+    reject_merge: bool,
     invalidated_error: Option<SlateDBError>,
     last_key: Option<Bytes>,
     order: IterationOrder,
@@ -265,6 +226,8 @@ pub struct DbIterator {
 }
 
 impl DbIterator {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new(
         range: BytesRange,
         write_batch_iter: Option<WriteBatchIterator>,
@@ -275,45 +238,108 @@ impl DbIterator {
         order: IterationOrder,
         read_trace: ReadTrace,
     ) -> Result<Self, SlateDBError> {
+        Self::new_inner(
+            range,
+            write_batch_iter,
+            mem_iters,
+            Some(segment_iter),
+            max_seq,
+            false,
+            merge_operator,
+            order,
+            read_trace,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_optimized(
+        range: BytesRange,
+        write_batch_iter: Option<WriteBatchIterator>,
+        mem_iters: Vec<Box<dyn RowEntryIterator + 'static>>,
+        segment_iter: Option<Box<dyn RowEntryIterator + 'static>>,
+        max_seq: Option<u64>,
+        merge_operator: Option<MergeOperatorType>,
+        order: IterationOrder,
+        read_trace: ReadTrace,
+    ) -> Result<Self, SlateDBError> {
+        Self::new_inner(
+            range,
+            write_batch_iter,
+            mem_iters,
+            segment_iter,
+            max_seq,
+            true,
+            merge_operator,
+            order,
+            read_trace,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn new_inner(
+        range: BytesRange,
+        write_batch_iter: Option<WriteBatchIterator>,
+        mem_iters: impl IntoIterator<Item = Box<dyn RowEntryIterator + 'static>>,
+        segment_iter: Option<Box<dyn RowEntryIterator + 'static>>,
+        max_seq: Option<u64>,
+        mem_prefiltered: bool,
+        merge_operator: Option<MergeOperatorType>,
+        order: IterationOrder,
+        read_trace: ReadTrace,
+    ) -> Result<Self, SlateDBError> {
         let read_span = read_trace.read_span();
 
         // The write_batch iterator is provided only when operating within a Transaction. It represents the uncommitted
         // writes made during the transaction. We do not need to apply the max_seq filter to them, because they do
-        // not have an real committed sequence number yet.
-        let write_batch_iter = write_batch_iter
-            .map(|iter| Box::new(iter) as Box<dyn RowEntryIterator + 'static>)
-            .unwrap_or_else(|| Box::new(EmptyIterator::new()));
+        // not have a real committed sequence number yet.
+        let write_batch_iter =
+            write_batch_iter.map(|iter| Box::new(iter) as Box<dyn RowEntryIterator + 'static>);
 
-        // Apply the max_seq filter before any deduping merge. The
-        // per-segment merge inside `segment_iter` runs with dedup disabled,
-        // so wrapping the chain as a whole is equivalent to wrapping
-        // each leaf — versions > max_seq are dropped before the
-        // top-level merge dedups.
-        //
-        // Example: a leaf carries [(key1, seq=96), (key1, seq=110)]
-        // and another carries [(key1, seq=95)]. With max_seq=100,
-        // filtering after a deduping merge would let seq=110 win and
-        // then drop it, losing the correct seq=96 answer. Filter first.
-        let mem_iters = apply_filters(mem_iters, max_seq);
-        let segment_iter = Box::new(FilterIterator::new_with_max_seq(segment_iter, max_seq))
-            as Box<dyn RowEntryIterator + 'static>;
+        // Apply the max_seq filter before any deduping merge. Skip wrapping when `max_seq`
+        // is `None` or when `mem_iters` already enforce `max_seq` internally.
+        let mem_iters: Vec<Box<dyn RowEntryIterator + 'static>> = if mem_prefiltered {
+            mem_iters.into_iter().collect()
+        } else {
+            apply_filters(mem_iters, max_seq)
+        };
+        let segment_iter = segment_iter.map(|seg| match max_seq {
+            Some(ms) => Box::new(FilterIterator::new_with_max_seq(seg, Some(ms)))
+                as Box<dyn RowEntryIterator + 'static>,
+            None => seg,
+        });
 
-        let mut iter = match range.as_point() {
+        let mut iter: Box<dyn RowEntryIterator + 'static> = match range.as_point() {
             Some(key) => Box::new(GetIterator::new(
                 key.clone(),
                 write_batch_iter,
                 mem_iters,
                 segment_iter,
-            )) as Box<dyn RowEntryIterator + 'static>,
-            None => Box::new(ScanIterator::new(
-                write_batch_iter,
-                mem_iters,
-                segment_iter,
-                order,
-            )?) as Box<dyn RowEntryIterator + 'static>,
+            )),
+            None => {
+                // Flatten all non-empty scan arms directly into one `MergeIterator`,
+                // avoiding `EmptyIterator`, `ScanIterator`, and nested `MergeIterator` layers.
+                let mut arms: Vec<Box<dyn RowEntryIterator + 'static>> =
+                    Vec::with_capacity(mem_iters.len() + 2);
+                if let Some(wb) = write_batch_iter {
+                    arms.push(wb);
+                }
+                arms.extend(mem_iters);
+                if let Some(seg) = segment_iter {
+                    arms.push(seg);
+                }
+                match arms.len() {
+                    0 => Box::new(EmptyIterator::new()),
+                    // Always keep a single top-level `MergeIterator` (even for 1 arm) so
+                    // multiple versions of the same key within a memtable or segment chain
+                    // are deduplicated and newer tombstones suppress older shadowed values.
+                    _ => Box::new(MergeIterator::new_with_order(arms, order)?),
+                }
+            }
         };
 
-        if let Some(merge_operator) = merge_operator {
+        let reject_merge = if let Some(merge_operator) = merge_operator {
             iter = Box::new(MergeOperatorIterator::new(
                 merge_operator,
                 iter,
@@ -324,16 +350,17 @@ impl DbIterator {
                 None,
                 read_trace,
             ));
+            false
         } else {
-            // When no merge operator is configured, wrap with iterator that errors on merge operands
-            iter = Box::new(MergeOperatorRequiredIterator::new(iter));
-        }
+            true
+        };
 
         iter.init().instrument(read_span.clone()).await?;
 
         Ok(DbIterator {
             range,
             iter,
+            reject_merge,
             invalidated_error: None,
             last_key: None,
             order,
@@ -378,6 +405,9 @@ impl DbIterator {
                 match next {
                     Ok(Some(entry)) => match entry.value {
                         ValueDeletable::Tombstone => continue,
+                        ValueDeletable::Merge(_) if self.reject_merge => {
+                            break Err(SlateDBError::MergeOperatorMissing);
+                        }
                         _ => break Ok(Some(entry)),
                     },
                     Ok(None) => break Ok(None),
