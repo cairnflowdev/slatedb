@@ -190,6 +190,7 @@ pub struct DbBuilder<P: Into<Path>> {
     share_clone_cache: bool,
     block_cache_policy: BlockCachePolicy,
     system_clock: Option<Arc<dyn SystemClock>>,
+    gc_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
     write_runtime: Option<Handle>,
     flush_runtime: Option<Handle>,
@@ -227,6 +228,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             share_clone_cache: false,
             block_cache_policy: BlockCachePolicy::default(),
             system_clock: None,
+            gc_clock: None,
             gc_runtime: None,
             write_runtime: None,
             flush_runtime: None,
@@ -362,6 +364,18 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// scheduling operations such as compaction and garbage collection.
     pub fn with_system_clock(mut self, clock: Arc<dyn SystemClock>) -> Self {
         self.system_clock = Some(clock);
+        self
+    }
+
+    /// Sets a separate clock for the embedded garbage collector (manifest/SST age checks
+    /// and checkpoint expiry) and for `ManifestStore`/`CompactionsStore` boundary trust
+    /// windows. Defaults to `system_clock` when unset.
+    ///
+    /// Use this when `system_clock` is wrapped in a monotonic floor clock after failover
+    /// from a clock-ahead node so a pinned future writer clock neither accelerates GC nor
+    /// freezes boundary trust window expiration.
+    pub fn with_gc_clock(mut self, clock: Arc<dyn SystemClock>) -> Self {
+        self.gc_clock = Some(clock);
         self
     }
 
@@ -654,10 +668,14 @@ impl<P: Into<Path>> DbBuilder<P> {
             ..SsTableFormat::default()
         };
 
-        // Setup the manifest store and load latest manifest
+        // Setup the manifest store and load latest manifest.
+        // GC age checks, checkpoint expiry, and boundary trust windows use `gc_clock`
+        // (defaulting to `system_clock`) so a writer FloorClock pinned ahead after
+        // failover neither accelerates GC nor freezes boundary trust windows.
+        let gc_clock = self.gc_clock.unwrap_or_else(|| system_clock.clone());
         let boundary_trust = self
             .boundary_trust_window
-            .map(|window| (window, system_clock.clone()));
+            .map(|window| (window, gc_clock.clone()));
         let manifest_store = Arc::new(ManifestStore::new_with_options(
             &path,
             retrying_main_object_store.clone(),
@@ -977,7 +995,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 TableStoreKind::GC,
             ));
             let gc = gc_builder
-                .with_system_clock(system_clock.clone())
+                .with_system_clock(gc_clock.clone())
                 .with_metrics_recorder(metrics_recorder.clone())
                 .with_seed(rand.rng().next_u64())
                 .build_collector(
