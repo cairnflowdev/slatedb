@@ -67,6 +67,7 @@ pub struct Admin {
     pub(crate) merge_operator: Option<MergeOperatorType>,
     pub(crate) block_transformer: Option<Arc<dyn BlockTransformer>>,
     pub(crate) wal_admin: Arc<dyn WalAdmin>,
+    pub(crate) use_manifest_envelope: bool,
 }
 
 impl Admin {
@@ -839,9 +840,11 @@ impl Admin {
                 let Some(final_checkpoint_id) = external_db.final_checkpoint_id else {
                     continue;
                 };
-                let parent_store = Arc::new(ManifestStore::new(
+                let parent_store = Arc::new(ManifestStore::new_with_options(
                     &Path::from(external_db.path.as_str()),
                     self.retrying_store(ObjectStoreType::Main),
+                    None,
+                    self.use_manifest_envelope,
                 ));
                 let mut parent =
                     match StoredManifest::load(parent_store, self.system_clock.clone()).await {
@@ -979,7 +982,12 @@ impl Admin {
     }
 
     fn manifest_store(&self) -> ManifestStore {
-        ManifestStore::new(&self.path, self.retrying_store(ObjectStoreType::Main))
+        ManifestStore::new_with_options(
+            &self.path,
+            self.retrying_store(ObjectStoreType::Main),
+            None,
+            self.use_manifest_envelope,
+        )
     }
 
     fn compactions_store(&self) -> CompactionsStore {
@@ -1033,6 +1041,7 @@ impl Admin {
             self.retrying_store(ObjectStoreType::Main),
         )
         .with_wal_admin(self.wal_admin.clone())
+        .with_manifest_envelope(self.use_manifest_envelope)
     }
 
     /// Creates a new builder for an admin client at the given path.

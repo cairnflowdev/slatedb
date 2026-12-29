@@ -61,6 +61,14 @@ use crate::utils::clamp_allocated_size_bytes;
 use slatedb_txn_obj::ObjectCodec;
 
 pub(crate) const MANIFEST_FORMAT_VERSION: u16 = 2;
+/// Vendor-namespaced Cairnflow manifest envelope wrapping a vanilla upstream SlateDB
+/// manifest (`0x0002` / future `0x0003`) together with Cairnflow's `closed` and
+/// `wal_name` metadata in a single CAS object without appending fork fields to the
+/// upstream `ManifestV2` FlatBuffer vtable.
+pub(crate) const MANIFEST_ENVELOPE_FORMAT_VERSION: u16 = 0xCF02;
+const ENVELOPE_FLAG_CLOSED: u8 = 0x01;
+const ENVELOPE_FLAG_WAL_NAME: u8 = 0x02;
+const ENVELOPE_KNOWN_FLAGS: u8 = ENVELOPE_FLAG_CLOSED | ENVELOPE_FLAG_WAL_NAME;
 /// v2 (current) adds the `DrainSegmentSpec` union variant per RFC-0024 and
 /// persists the tiered destination explicitly so L0-only compactions round-trip
 /// across restart. v1 files have no destination field and infer it from SR
@@ -172,6 +180,21 @@ impl FlatBufferSsTableInfoCodec {
 
 pub(crate) struct FlatBufferManifestCodec {}
 
+/// Manifest codec that writes Cairnflow's `0xCF02` vendor envelope wrapping a vanilla
+/// `ManifestV2` (without fork vtable slots 40/42) while decoding V1, legacy V2, and
+/// `0xCF02` envelopes identically to [`FlatBufferManifestCodec`].
+pub(crate) struct EnvelopeManifestCodec {}
+
+impl ObjectCodec<Manifest> for EnvelopeManifestCodec {
+    fn encode(&self, manifest: &Manifest) -> Bytes {
+        FlatBufferManifestCodec::encode_envelope(manifest)
+    }
+
+    fn decode(&self, bytes: &Bytes) -> Result<Manifest, Box<dyn std::error::Error + Send + Sync>> {
+        FlatBufferManifestCodec {}.decode(bytes)
+    }
+}
+
 impl ObjectCodec<Manifest> for FlatBufferManifestCodec {
     fn encode(&self, manifest: &Manifest) -> Bytes {
         // RFC-0004 Phase 2 of the manifest V1->V2 rollout: write V2
@@ -185,7 +208,23 @@ impl ObjectCodec<Manifest> for FlatBufferManifestCodec {
             return Err(Box::new(SlateDBError::EmptyManifest));
         }
         let version = u16::from_be_bytes([bytes[0], bytes[1]]);
-        let unversioned_bytes = bytes.slice(2..);
+        match version {
+            1 | 2 => Self::decode_inner(version, bytes.slice(2..)),
+            MANIFEST_ENVELOPE_FORMAT_VERSION => Self::decode_envelope(bytes),
+            _ => Err(Box::new(SlateDBError::InvalidVersion {
+                format_name: "manifest",
+                supported_versions: vec![1, 2, MANIFEST_ENVELOPE_FORMAT_VERSION],
+                actual_version: version,
+            })),
+        }
+    }
+}
+
+impl FlatBufferManifestCodec {
+    fn decode_inner(
+        version: u16,
+        unversioned_bytes: Bytes,
+    ) -> Result<Manifest, Box<dyn std::error::Error + Send + Sync>> {
         match version {
             1 => {
                 let manifest = flatbuffers::root_with_opts::<ManifestV1>(
@@ -208,9 +247,97 @@ impl ObjectCodec<Manifest> for FlatBufferManifestCodec {
             })),
         }
     }
-}
 
-impl FlatBufferManifestCodec {
+    fn decode_envelope(
+        bytes: &Bytes,
+    ) -> Result<Manifest, Box<dyn std::error::Error + Send + Sync>> {
+        if bytes.len() < 6 {
+            return Err(Box::new(SlateDBError::InvalidDBState));
+        }
+        let ext_len = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        let inner_start = 6usize
+            .checked_add(ext_len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or(SlateDBError::InvalidDBState)?;
+        let ext = &bytes[6..inner_start];
+        if ext.is_empty() {
+            return Err(Box::new(SlateDBError::InvalidDBState));
+        }
+        let flags = ext[0];
+        if (flags & !ENVELOPE_KNOWN_FLAGS) != 0 {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown manifest envelope flags: 0x{flags:02x}"),
+            )));
+        }
+        let closed = (flags & ENVELOPE_FLAG_CLOSED) != 0;
+        let mut pos = 1usize;
+        let wal_name = if (flags & ENVELOPE_FLAG_WAL_NAME) != 0 {
+            if pos + 2 > ext.len() {
+                return Err(Box::new(SlateDBError::InvalidDBState));
+            }
+            let len = u16::from_be_bytes([ext[pos], ext[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len > ext.len() {
+                return Err(Box::new(SlateDBError::InvalidDBState));
+            }
+            let name = std::str::from_utf8(&ext[pos..pos + len])
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .to_string();
+            pos += len;
+            Some(name)
+        } else {
+            None
+        };
+        if pos != ext.len() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unexpected trailing bytes in manifest envelope header: {} != {}",
+                    pos,
+                    ext.len()
+                ),
+            )));
+        }
+        let inner = bytes.slice(inner_start..);
+        if inner.len() < 2 {
+            return Err(Box::new(SlateDBError::EmptyManifest));
+        }
+        let inner_version = u16::from_be_bytes([inner[0], inner[1]]);
+        let mut manifest = Self::decode_inner(inner_version, inner.slice(2..))?;
+        manifest.core.closed = closed;
+        manifest.core.wal_name = wal_name;
+        Ok(manifest)
+    }
+
+    pub(crate) fn encode_envelope(manifest: &Manifest) -> Bytes {
+        let builder = FlatBufferBuilder::new();
+        let mut db_fb_builder = DbFlatBufferBuilder::new(builder);
+        let inner = db_fb_builder.create_manifest_inner(manifest, false);
+
+        let mut flags = 0u8;
+        if manifest.core.closed {
+            flags |= ENVELOPE_FLAG_CLOSED;
+        }
+        if manifest.core.wal_name.is_some() {
+            flags |= ENVELOPE_FLAG_WAL_NAME;
+        }
+        let mut ext = BytesMut::new();
+        ext.put_u8(flags);
+        if let Some(wal_name) = &manifest.core.wal_name {
+            let raw = wal_name.as_bytes();
+            let len = u16::try_from(raw.len()).expect("wal_name length must fit in u16");
+            ext.put_u16(len);
+            ext.put_slice(raw);
+        }
+
+        let mut bytes = BytesMut::with_capacity(6 + ext.len() + inner.len());
+        bytes.put_u16(MANIFEST_ENVELOPE_FORMAT_VERSION);
+        bytes.put_u32(u32::try_from(ext.len()).expect("manifest envelope header fits in u32"));
+        bytes.put_slice(&ext);
+        bytes.put_slice(&inner);
+        bytes.into()
+    }
     fn decode_uuid(uuid: Uuid) -> uuid::Uuid {
         uuid::Uuid::from_u64_pair(uuid.high(), uuid.low())
     }
@@ -1293,6 +1420,10 @@ impl<'b> DbFlatBufferBuilder<'b> {
     }
 
     fn create_manifest(&mut self, manifest: &Manifest) -> Bytes {
+        self.create_manifest_inner(manifest, true)
+    }
+
+    fn create_manifest_inner(&mut self, manifest: &Manifest, include_fork_fields: bool) -> Bytes {
         let core = &manifest.core;
 
         // Collect all unique SSTs from l0, compacted runs, and segments.
@@ -1323,10 +1454,13 @@ impl<'b> DbFlatBufferBuilder<'b> {
             .segment_extractor_name
             .as_ref()
             .map(|name| self.builder.create_string(name));
-        let wal_name = core
-            .wal_name
-            .as_ref()
-            .map(|name| self.builder.create_string(name));
+        let wal_name = if include_fork_fields {
+            core.wal_name
+                .as_ref()
+                .map(|name| self.builder.create_string(name))
+        } else {
+            None
+        };
         let checkpoints = self.add_checkpoints(&core.checkpoints);
         let external_dbs = if manifest.external_dbs.is_empty() {
             None
@@ -1374,7 +1508,7 @@ impl<'b> DbFlatBufferBuilder<'b> {
                 segments: Some(segments),
                 segment_extractor_name,
                 wal_name,
-                closed: core.closed,
+                closed: include_fork_fields && core.closed,
             },
         );
         self.builder.finish(manifest, None);
@@ -1583,7 +1717,8 @@ mod tests {
     };
     use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType};
     use crate::flatbuffer_types::{
-        FlatBufferCompactionsCodec, FlatBufferManifestCodec, SsTableIndexOwned,
+        EnvelopeManifestCodec, FlatBufferCompactionsCodec, FlatBufferManifestCodec,
+        SsTableIndexOwned, MANIFEST_ENVELOPE_FORMAT_VERSION,
     };
     use crate::manifest::{ExternalDb, LsmTreeState, Manifest, ManifestCore, Segment};
     use crate::subcompaction::Subcompaction;
@@ -1875,7 +2010,10 @@ mod tests {
                     panic!("Expected SlateDBError::InvalidVersion but got {:?}", err);
                 };
                 assert_eq!(*format_name, "manifest");
-                assert_eq!(*supported_versions, vec![1u16, 2]);
+                assert_eq!(
+                    *supported_versions,
+                    vec![1u16, 2, MANIFEST_ENVELOPE_FORMAT_VERSION]
+                );
                 assert_eq!(*actual_version, MANIFEST_FORMAT_VERSION + 1);
             }
             _ => panic!("Should fail with version mismatch"),
@@ -2975,5 +3113,77 @@ mod tests {
         let decoded_v2 = codec.decode(&v2_bytes).expect("failed to decode V2");
 
         assert_eq!(decoded_v1, decoded_v2);
+    }
+
+    #[test]
+    fn test_manifest_envelope_roundtrip_and_vanilla_inner_v2() {
+        let mut manifest = Manifest::initial(ManifestCore::new());
+        manifest.writer_epoch = 17;
+        manifest.compactor_epoch = 4;
+        manifest.core.wal_name = Some("cairnflow-shared".to_string());
+        manifest.core.closed = true;
+        manifest.core.last_l0_seq = 42;
+
+        let envelope_codec = EnvelopeManifestCodec {};
+        let legacy_codec = FlatBufferManifestCodec {};
+
+        let encoded = envelope_codec.encode(&manifest);
+        assert_eq!(
+            u16::from_be_bytes([encoded[0], encoded[1]]),
+            MANIFEST_ENVELOPE_FORMAT_VERSION
+        );
+
+        // Both EnvelopeManifestCodec and FlatBufferManifestCodec decode 0xCF02.
+        let decoded_env = envelope_codec
+            .decode(&encoded)
+            .expect("decode via envelope");
+        let decoded_leg = legacy_codec.decode(&encoded).expect("decode via legacy");
+        assert_eq!(decoded_env, manifest);
+        assert_eq!(decoded_leg, manifest);
+
+        // Inner payload is a vanilla ManifestV2 (0x0002) with neither wal_name nor closed set.
+        let ext_len = u32::from_be_bytes([encoded[2], encoded[3], encoded[4], encoded[5]]) as usize;
+        let inner = encoded.slice(6 + ext_len..);
+        assert_eq!(u16::from_be_bytes([inner[0], inner[1]]), 2);
+        let decoded_inner = legacy_codec.decode(&inner).expect("decode vanilla inner");
+        assert_eq!(decoded_inner.core.wal_name, None);
+        assert!(!decoded_inner.core.closed);
+        assert_eq!(decoded_inner.writer_epoch, 17);
+        assert_eq!(decoded_inner.core.last_l0_seq, 42);
+
+        // Also round-trip with wal_name = None and closed = false.
+        let mut plain = Manifest::initial(ManifestCore::new());
+        plain.writer_epoch = 3;
+        let plain_bytes = envelope_codec.encode(&plain);
+        assert_eq!(legacy_codec.decode(&plain_bytes).unwrap(), plain);
+    }
+
+    #[test]
+    fn test_manifest_envelope_rejects_malformed_inputs() {
+        let codec = FlatBufferManifestCodec {};
+
+        // Truncated envelope header.
+        assert!(codec
+            .decode(&Bytes::from_static(&[0xCF, 0x02, 0x00]))
+            .is_err());
+
+        // Unknown flags bit set.
+        let mut bad_flags = BytesMut::new();
+        bad_flags.put_u16(MANIFEST_ENVELOPE_FORMAT_VERSION);
+        bad_flags.put_u32(1);
+        bad_flags.put_u8(0x04);
+        bad_flags.put_slice(&FlatBufferManifestCodec::create_from_manifest(
+            &Manifest::initial(ManifestCore::new()),
+        ));
+        assert!(codec.decode(&bad_flags.freeze()).is_err());
+
+        // Nested 0xCF02 envelope inside 0xCF02 must be rejected.
+        let inner_env = EnvelopeManifestCodec {}.encode(&Manifest::initial(ManifestCore::new()));
+        let mut nested = BytesMut::new();
+        nested.put_u16(MANIFEST_ENVELOPE_FORMAT_VERSION);
+        nested.put_u32(1);
+        nested.put_u8(0x00);
+        nested.put_slice(&inner_env);
+        assert!(codec.decode(&nested.freeze()).is_err());
     }
 }

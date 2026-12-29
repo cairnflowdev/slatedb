@@ -207,6 +207,7 @@ pub struct DbBuilder<P: Into<Path>> {
     wal_writer_init: Option<Box<dyn wal::WriterInit>>,
     expected_epoch: Option<u64>,
     boundary_trust_window: Option<Duration>,
+    use_manifest_envelope: bool,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
@@ -243,7 +244,16 @@ impl<P: Into<Path>> DbBuilder<P> {
             wal_writer_init: None,
             expected_epoch: None,
             boundary_trust_window: None,
+            use_manifest_envelope: false,
         }
+    }
+
+    /// Encodes manifests in Cairnflow's `0xCF02` vendor envelope wrapping a vanilla
+    /// upstream `ManifestV2` (keeping `closed` and `wal_name` out of the `ManifestV2`
+    /// FlatBuffer vtable). Readers always decode V1, legacy V2, and `0xCF02`.
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
+        self
     }
 
     /// Attempts to claim writer epoch `expected_epoch + 1`.
@@ -648,10 +658,11 @@ impl<P: Into<Path>> DbBuilder<P> {
         let boundary_trust = self
             .boundary_trust_window
             .map(|window| (window, system_clock.clone()));
-        let manifest_store = Arc::new(ManifestStore::new_with_boundary_trust(
+        let manifest_store = Arc::new(ManifestStore::new_with_options(
             &path,
             retrying_main_object_store.clone(),
             boundary_trust.clone(),
+            self.use_manifest_envelope,
         ));
         let compactions_store = Arc::new(CompactionsStore::new_with_boundary_trust(
             &path,
@@ -1033,6 +1044,7 @@ pub struct AdminBuilder<P: Into<Path>> {
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
+    use_manifest_envelope: bool,
 }
 
 impl<P: Into<Path>> AdminBuilder<P> {
@@ -1050,7 +1062,15 @@ impl<P: Into<Path>> AdminBuilder<P> {
             compaction_filter_supplier: None,
             merge_operator: None,
             block_transformer: None,
+            use_manifest_envelope: false,
         }
+    }
+
+    /// Encodes manifests written by admin operations in Cairnflow's `0xCF02` vendor
+    /// envelope (see [`DbBuilder::with_manifest_envelope`]).
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
+        self
     }
 
     /// Sets the system clock to use for administrative functions.
@@ -1144,6 +1164,7 @@ impl<P: Into<Path>> AdminBuilder<P> {
             compaction_filter_supplier: self.compaction_filter_supplier,
             merge_operator: self.merge_operator,
             block_transformer: self.block_transformer,
+            use_manifest_envelope: self.use_manifest_envelope,
         }
     }
 }
@@ -2415,6 +2436,7 @@ pub struct CloneBuilder<R: RangeBounds<Bytes> + Clone = (Bound<Bytes>, Bound<Byt
     projection_ranges: Option<Vec<R>>,
     segment_filter: Option<SegmentFilterFn>,
     segment_projection: Option<SegmentProjectionFn>,
+    use_manifest_envelope: bool,
 }
 
 impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
@@ -2434,7 +2456,15 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
             projection_ranges: None,
             segment_filter: None,
             segment_projection: None,
+            use_manifest_envelope: false,
         }
+    }
+
+    /// Encodes manifests written during clone operations in Cairnflow's `0xCF02` vendor
+    /// envelope (see [`DbBuilder::with_manifest_envelope`]).
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
+        self
     }
 
     pub fn with_clone_path(mut self, clone_path: Path) -> Self {
@@ -2537,7 +2567,7 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
                 fp_registry.clone(),
             ))
         };
-        crate::clone::create_clone(
+        crate::clone::create_clone_with_envelope(
             self.sources,
             self.clone_path,
             self.object_store,
@@ -2549,6 +2579,7 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
             self.projection_ranges,
             self.segment_filter,
             self.segment_projection,
+            self.use_manifest_envelope,
         )
         .await
         .map_err(crate::Error::from)

@@ -4,7 +4,7 @@ use crate::error::SlateDBError;
 use crate::error::SlateDBError::{
     CheckpointMissing, InvalidDBState, LatestTransactionalObjectVersionMissing, ManifestMissing,
 };
-use crate::flatbuffer_types::FlatBufferManifestCodec;
+use crate::flatbuffer_types::{EnvelopeManifestCodec, FlatBufferManifestCodec};
 use crate::manifest::invariants::manifest_invariants;
 use crate::manifest::{Manifest, ManifestCore, VersionedManifest};
 use log::debug;
@@ -517,12 +517,28 @@ impl ManifestStore {
         object_store: Arc<dyn ObjectStore>,
         trust: Option<(Duration, Arc<dyn SystemClock>)>,
     ) -> Self {
+        Self::new_with_options(root_path, object_store, trust, false)
+    }
+
+    /// Creates a manifest store with optional boundary trust window and optional
+    /// Cairnflow `0xCF02` vendor manifest envelope encoding.
+    pub(crate) fn new_with_options(
+        root_path: &Path,
+        object_store: Arc<dyn ObjectStore>,
+        trust: Option<(Duration, Arc<dyn SystemClock>)>,
+        use_manifest_envelope: bool,
+    ) -> Self {
+        let codec: Box<dyn slatedb_txn_obj::ObjectCodec<Manifest>> = if use_manifest_envelope {
+            Box::new(EnvelopeManifestCodec {})
+        } else {
+            Box::new(FlatBufferManifestCodec {})
+        };
         let mut protocol = ObjectStoreSequencedStorageProtocol::<Manifest>::new(
             root_path,
             object_store,
             "manifest",
             "manifest",
-            Box::new(FlatBufferManifestCodec {}),
+            codec,
         );
         if let Some((window, clock)) = trust {
             protocol = protocol.with_boundary_trust_window(window, clock);
