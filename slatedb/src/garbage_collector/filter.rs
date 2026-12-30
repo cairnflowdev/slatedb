@@ -12,6 +12,15 @@ use std::sync::Arc;
 /// are ignored.
 #[async_trait]
 pub trait GcFilter: Send + Sync {
+    /// Returns `true` when the entire GC cycle (including expired-checkpoint removal)
+    /// must pause before mutating the manifest or deleting any object.
+    ///
+    /// When `true`, `GarbageCollector` skips both checkpoint expiry and object deletion
+    /// and does not mark the pass as settled for `IdleSkip`.
+    fn should_pause(&self) -> bool {
+        false
+    }
+
     /// Returns the subset of `candidates` that may be deleted.
     async fn filter(&self, candidates: HashSet<ObjectMetadata>) -> HashSet<ObjectMetadata>;
 }

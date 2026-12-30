@@ -503,6 +503,7 @@ impl StoredManifest {
 
 pub(crate) struct ManifestStore {
     inner: Arc<dyn SequencedStorageProtocol<Manifest>>,
+    use_manifest_envelope: bool,
 }
 
 impl ManifestStore {
@@ -544,7 +545,14 @@ impl ManifestStore {
             protocol = protocol.with_boundary_trust_window(window, clock);
         }
         let inner: Arc<dyn SequencedStorageProtocol<Manifest>> = Arc::new(protocol);
-        Self { inner }
+        Self {
+            inner,
+            use_manifest_envelope,
+        }
+    }
+
+    pub(crate) fn use_manifest_envelope(&self) -> bool {
+        self.use_manifest_envelope
     }
 
     pub(crate) async fn advance_boundary(&self, id: u64) -> Result<(), SlateDBError> {

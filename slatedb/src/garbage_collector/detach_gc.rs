@@ -119,9 +119,11 @@ impl DetachGcTask {
             .final_checkpoint_id
             .expect("detachable entries must have final_checkpoint_id");
 
-        let parent_store = Arc::new(ManifestStore::new(
+        let parent_store = Arc::new(ManifestStore::new_with_options(
             &external_db.path.clone().into(),
             self.object_store.clone(),
+            None,
+            self.manifest_store.use_manifest_envelope(),
         ));
         let mut parent_manifest =
             StoredManifest::load(parent_store, self.system_clock.clone()).await?;

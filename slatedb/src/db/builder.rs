@@ -1201,6 +1201,7 @@ pub struct GarbageCollectorBuilder<P: Into<Path>> {
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
     boundary_trust_window: Option<Duration>,
+    use_manifest_envelope: bool,
 }
 
 impl<P: Into<Path>> GarbageCollectorBuilder<P> {
@@ -1216,6 +1217,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             system_clock: Arc::new(DefaultSystemClock::default()),
             rand: Arc::new(DbRand::default()),
             boundary_trust_window: None,
+            use_manifest_envelope: false,
         }
     }
 
@@ -1232,6 +1234,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             system_clock: self.system_clock,
             rand: self.rand,
             boundary_trust_window: self.boundary_trust_window,
+            use_manifest_envelope: self.use_manifest_envelope,
         }
     }
 
@@ -1283,6 +1286,13 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
     /// [`DbBuilder::with_boundary_trust_window`]).
     pub fn with_boundary_trust_window(mut self, window: Duration) -> Self {
         self.boundary_trust_window = Some(window);
+        self
+    }
+
+    /// Encodes manifests written by GC (checkpoint expiry and parent detach) in
+    /// Cairnflow's `0xCF02` vendor envelope.
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
         self
     }
 
@@ -1343,10 +1353,11 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
         let boundary_trust = self
             .boundary_trust_window
             .map(|w| (w, self.system_clock.clone()));
-        let manifest_store = Arc::new(ManifestStore::new_with_boundary_trust(
+        let manifest_store = Arc::new(ManifestStore::new_with_options(
             &path,
             retrying_main_object_store.clone(),
             boundary_trust.clone(),
+            self.use_manifest_envelope,
         ));
         let compactions_store = Arc::new(CompactionsStore::new_with_boundary_trust(
             &path,
