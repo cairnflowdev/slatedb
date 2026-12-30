@@ -117,6 +117,14 @@ pub struct DbReader {
     stream_task: parking_lot::Mutex<Option<StreamTask>>,
 }
 
+impl Drop for DbReader {
+    fn drop(&mut self) {
+        // Cancel the background ManifestPoller if `.close().await` was not called so
+        // dropping a reader never leaks the task, `Arc<DbReaderInner>`, or S3 polls.
+        self.task_executor.cancel_task(DB_READER_TASK_NAME);
+    }
+}
+
 struct DbReaderInner {
     manifest_store: Arc<ManifestStore>,
     table_store: Arc<TableStore>,

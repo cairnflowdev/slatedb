@@ -105,6 +105,7 @@ pub struct GarbageCollector {
     options: GarbageCollectorOptions,
     stats: Arc<GcStats>,
     system_clock: Arc<dyn SystemClock>,
+    gc_filter: Option<Arc<dyn GcFilter>>,
     task_executor: Arc<MessageHandlerExecutor>,
     manifest_gc_task: Option<ManifestGcTask>,
     wal_gc_task: Option<WalGcTask>,
@@ -460,6 +461,7 @@ impl GarbageCollector {
             options,
             stats,
             system_clock,
+            gc_filter,
             task_executor,
             manifest_gc_task,
             wal_gc_task,
@@ -532,6 +534,9 @@ impl GarbageCollector {
     /// Returns `true` when every configured task succeeded so [`IdleSkip`] only marks
     /// the pass settled after a clean run.
     async fn run_gc_cycle(&self) -> bool {
+        if self.gc_filter.as_ref().is_some_and(|f| f.should_pause()) {
+            return false;
+        }
         let stored_manifest = match self.remove_expired_checkpoints().await {
             Ok(m) => m,
             Err(e) => {
@@ -612,6 +617,12 @@ impl GarbageCollector {
                 all_ok = false;
             }
         }
+        // If clock skew crossed the pause threshold mid-cycle, individual tasks returned
+        // `Ok(())` with deletions filtered out — return `false` so `IdleSkip` does not
+        // suppress subsequent GC cycles.
+        if self.gc_filter.as_ref().is_some_and(|f| f.should_pause()) {
+            return false;
+        }
         all_ok
     }
 
@@ -665,6 +676,9 @@ impl GarbageCollector {
 
     #[instrument(level = "debug", skip_all, fields(resource = task.resource()))]
     async fn run_gc_task<T: GcTask + std::fmt::Debug>(&self, task: &T) -> bool {
+        if self.gc_filter.as_ref().is_some_and(|f| f.should_pause()) {
+            return false;
+        }
         if let Err(e) = self.remove_expired_checkpoints().await {
             error!(
                 "error removing expired checkpoints [resource={}, error={:?}]",
@@ -680,7 +694,7 @@ impl GarbageCollector {
             );
             false
         } else {
-            true
+            !self.gc_filter.as_ref().is_some_and(|f| f.should_pause())
         }
     }
 

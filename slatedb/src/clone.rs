@@ -47,6 +47,7 @@ struct CreateCloneManifestResult {
     copy_wal_params: Option<CopyWalParams>,
 }
 
+#[cfg(test)]
 pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
     clone_sources: Vec<CloneSourceSpec<R>>,
     clone_path: P,
@@ -58,6 +59,35 @@ pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
     projection_ranges: Option<Vec<R>>,
     segment_filter: Option<SegmentFilterFn>,
     segment_projection: Option<SegmentProjectionFn>,
+) -> Result<(), SlateDBError> {
+    create_clone_with_envelope(
+        clone_sources,
+        clone_path,
+        object_store,
+        wal_admin,
+        fp_registry,
+        system_clock,
+        rand,
+        projection_ranges,
+        segment_filter,
+        segment_projection,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn create_clone_with_envelope<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
+    clone_sources: Vec<CloneSourceSpec<R>>,
+    clone_path: P,
+    object_store: Arc<dyn ObjectStore>,
+    wal_admin: Arc<dyn WalAdmin>,
+    fp_registry: Arc<FailPointRegistry>,
+    system_clock: Arc<dyn SystemClock>,
+    rand: Arc<DbRand>,
+    projection_ranges: Option<Vec<R>>,
+    segment_filter: Option<SegmentFilterFn>,
+    segment_projection: Option<SegmentProjectionFn>,
+    use_manifest_envelope: bool,
 ) -> Result<(), SlateDBError> {
     let clone_path = clone_path.into();
 
@@ -77,6 +107,7 @@ pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
         segment_filter,
         segment_projection,
         wal_admin.as_ref(),
+        use_manifest_envelope,
     )
     .await?;
 
@@ -110,8 +141,14 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
     segment_filter: Option<SegmentFilterFn>,
     segment_projection: Option<SegmentProjectionFn>,
     wal_admin: &dyn WalAdmin,
+    use_manifest_envelope: bool,
 ) -> Result<CreateCloneManifestResult, SlateDBError> {
-    let clone_manifest_store = Arc::new(ManifestStore::new(&clone_path, object_store.clone()));
+    let clone_manifest_store = Arc::new(ManifestStore::new_with_options(
+        &clone_path,
+        object_store.clone(),
+        None,
+        use_manifest_envelope,
+    ));
 
     let (clone_manifest, copy_wal_params) =
         match StoredManifest::try_load(clone_manifest_store.clone(), system_clock.clone()).await? {
@@ -156,6 +193,7 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
                             &projection_ranges,
                             segment_filter.as_ref(),
                             segment_projection.as_ref(),
+                            use_manifest_envelope,
                         )
                         .await?;
                         Some(copy_wal_params_for_source(
@@ -177,6 +215,7 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
                     &projection_ranges,
                     segment_filter.as_ref(),
                     segment_projection.as_ref(),
+                    use_manifest_envelope,
                 )
                 .await?;
                 validate_wal_names(&sources, wal_admin)?;
@@ -248,11 +287,20 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
         let external_db_manifest_store = source_specs
             .iter()
             .find(|p| p.path.to_string() == external_db.path)
-            .map(|p| Arc::new(ManifestStore::new(&p.path, object_store.clone())))
+            .map(|p| {
+                Arc::new(ManifestStore::new_with_options(
+                    &p.path,
+                    object_store.clone(),
+                    None,
+                    use_manifest_envelope,
+                ))
+            })
             .unwrap_or_else(|| {
-                Arc::new(ManifestStore::new(
+                Arc::new(ManifestStore::new_with_options(
                     &external_db.path.clone().into(),
                     object_store.clone(),
+                    None,
+                    use_manifest_envelope,
                 ))
             });
 
@@ -334,6 +382,7 @@ async fn build_sources<R: RangeBounds<Bytes> + Clone>(
     projection_ranges: &Option<Vec<R>>,
     segment_filter: Option<&SegmentFilterFn>,
     segment_projection: Option<&SegmentProjectionFn>,
+    use_manifest_envelope: bool,
 ) -> Result<Vec<CloneSource>, SlateDBError> {
     let mut result: Vec<CloneSource> = vec![];
     for source in source_specs {
@@ -347,6 +396,7 @@ async fn build_sources<R: RangeBounds<Bytes> + Clone>(
                 projection_ranges,
                 segment_filter,
                 segment_projection,
+                use_manifest_envelope,
             )
             .await?,
         );
@@ -363,8 +413,14 @@ async fn build_source<R: RangeBounds<Bytes> + Clone>(
     projection_ranges: &Option<Vec<R>>,
     segment_filter: Option<&SegmentFilterFn>,
     segment_projection: Option<&SegmentProjectionFn>,
+    use_manifest_envelope: bool,
 ) -> Result<CloneSource, SlateDBError> {
-    let manifest_store = Arc::new(ManifestStore::new(&source.path, object_store.clone()));
+    let manifest_store = Arc::new(ManifestStore::new_with_options(
+        &source.path,
+        object_store.clone(),
+        None,
+        use_manifest_envelope,
+    ));
     let mut latest_manifest =
         load_initialized_manifest(manifest_store.clone(), system_clock.clone()).await?;
     let checkpoint =
@@ -426,6 +482,7 @@ async fn rebuild_source<R: RangeBounds<Bytes> + Clone>(
     projection_ranges: &Option<Vec<R>>,
     segment_filter: Option<&SegmentFilterFn>,
     segment_projection: Option<&SegmentProjectionFn>,
+    use_manifest_envelope: bool,
 ) -> Result<CloneSource, SlateDBError> {
     // `Manifest::cloned` appends the direct parent after inherited external DBs. Search in reverse
     // so a parent that also appears in its own ancestry still resolves to the direct source.
@@ -437,7 +494,12 @@ async fn rebuild_source<R: RangeBounds<Bytes> + Clone>(
         .rev()
         .find(|external_db| external_db.path == source_path)
         .ok_or(SlateDBError::CloneExternalDbMissing)?;
-    let manifest_store = Arc::new(ManifestStore::new(&source_spec.path, object_store.clone()));
+    let manifest_store = Arc::new(ManifestStore::new_with_options(
+        &source_spec.path,
+        object_store.clone(),
+        None,
+        use_manifest_envelope,
+    ));
     let latest_manifest = load_initialized_manifest(manifest_store, system_clock.clone()).await?;
     let checkpoint_id = external_db
         .final_checkpoint_id
@@ -457,6 +519,7 @@ async fn rebuild_source<R: RangeBounds<Bytes> + Clone>(
         projection_ranges,
         segment_filter,
         segment_projection,
+        use_manifest_envelope,
     )
     .await
 }

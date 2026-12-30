@@ -190,6 +190,7 @@ pub struct DbBuilder<P: Into<Path>> {
     share_clone_cache: bool,
     block_cache_policy: BlockCachePolicy,
     system_clock: Option<Arc<dyn SystemClock>>,
+    gc_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
     write_runtime: Option<Handle>,
     flush_runtime: Option<Handle>,
@@ -207,6 +208,7 @@ pub struct DbBuilder<P: Into<Path>> {
     wal_writer_init: Option<Box<dyn wal::WriterInit>>,
     expected_epoch: Option<u64>,
     boundary_trust_window: Option<Duration>,
+    use_manifest_envelope: bool,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
@@ -226,6 +228,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             share_clone_cache: false,
             block_cache_policy: BlockCachePolicy::default(),
             system_clock: None,
+            gc_clock: None,
             gc_runtime: None,
             write_runtime: None,
             flush_runtime: None,
@@ -243,7 +246,16 @@ impl<P: Into<Path>> DbBuilder<P> {
             wal_writer_init: None,
             expected_epoch: None,
             boundary_trust_window: None,
+            use_manifest_envelope: false,
         }
+    }
+
+    /// Encodes manifests in Cairnflow's `0xCF02` vendor envelope wrapping a vanilla
+    /// upstream `ManifestV2` (keeping `closed` and `wal_name` out of the `ManifestV2`
+    /// FlatBuffer vtable). Readers always decode V1, legacy V2, and `0xCF02`.
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
+        self
     }
 
     /// Attempts to claim writer epoch `expected_epoch + 1`.
@@ -352,6 +364,18 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// scheduling operations such as compaction and garbage collection.
     pub fn with_system_clock(mut self, clock: Arc<dyn SystemClock>) -> Self {
         self.system_clock = Some(clock);
+        self
+    }
+
+    /// Sets a separate clock for the embedded garbage collector (manifest/SST age checks
+    /// and checkpoint expiry) and for `ManifestStore`/`CompactionsStore` boundary trust
+    /// windows. Defaults to `system_clock` when unset.
+    ///
+    /// Use this when `system_clock` is wrapped in a monotonic floor clock after failover
+    /// from a clock-ahead node so a pinned future writer clock neither accelerates GC nor
+    /// freezes boundary trust window expiration.
+    pub fn with_gc_clock(mut self, clock: Arc<dyn SystemClock>) -> Self {
+        self.gc_clock = Some(clock);
         self
     }
 
@@ -644,14 +668,19 @@ impl<P: Into<Path>> DbBuilder<P> {
             ..SsTableFormat::default()
         };
 
-        // Setup the manifest store and load latest manifest
+        // Setup the manifest store and load latest manifest.
+        // GC age checks, checkpoint expiry, and boundary trust windows use `gc_clock`
+        // (defaulting to `system_clock`) so a writer FloorClock pinned ahead after
+        // failover neither accelerates GC nor freezes boundary trust windows.
+        let gc_clock = self.gc_clock.unwrap_or_else(|| system_clock.clone());
         let boundary_trust = self
             .boundary_trust_window
-            .map(|window| (window, system_clock.clone()));
-        let manifest_store = Arc::new(ManifestStore::new_with_boundary_trust(
+            .map(|window| (window, gc_clock.clone()));
+        let manifest_store = Arc::new(ManifestStore::new_with_options(
             &path,
             retrying_main_object_store.clone(),
             boundary_trust.clone(),
+            self.use_manifest_envelope,
         ));
         let compactions_store = Arc::new(CompactionsStore::new_with_boundary_trust(
             &path,
@@ -966,7 +995,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 TableStoreKind::GC,
             ));
             let gc = gc_builder
-                .with_system_clock(system_clock.clone())
+                .with_system_clock(gc_clock.clone())
                 .with_metrics_recorder(metrics_recorder.clone())
                 .with_seed(rand.rng().next_u64())
                 .build_collector(
@@ -1033,6 +1062,7 @@ pub struct AdminBuilder<P: Into<Path>> {
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
+    use_manifest_envelope: bool,
 }
 
 impl<P: Into<Path>> AdminBuilder<P> {
@@ -1050,7 +1080,15 @@ impl<P: Into<Path>> AdminBuilder<P> {
             compaction_filter_supplier: None,
             merge_operator: None,
             block_transformer: None,
+            use_manifest_envelope: false,
         }
+    }
+
+    /// Encodes manifests written by admin operations in Cairnflow's `0xCF02` vendor
+    /// envelope (see [`DbBuilder::with_manifest_envelope`]).
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
+        self
     }
 
     /// Sets the system clock to use for administrative functions.
@@ -1144,6 +1182,7 @@ impl<P: Into<Path>> AdminBuilder<P> {
             compaction_filter_supplier: self.compaction_filter_supplier,
             merge_operator: self.merge_operator,
             block_transformer: self.block_transformer,
+            use_manifest_envelope: self.use_manifest_envelope,
         }
     }
 }
@@ -1162,6 +1201,7 @@ pub struct GarbageCollectorBuilder<P: Into<Path>> {
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
     boundary_trust_window: Option<Duration>,
+    use_manifest_envelope: bool,
 }
 
 impl<P: Into<Path>> GarbageCollectorBuilder<P> {
@@ -1177,6 +1217,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             system_clock: Arc::new(DefaultSystemClock::default()),
             rand: Arc::new(DbRand::default()),
             boundary_trust_window: None,
+            use_manifest_envelope: false,
         }
     }
 
@@ -1193,6 +1234,7 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
             system_clock: self.system_clock,
             rand: self.rand,
             boundary_trust_window: self.boundary_trust_window,
+            use_manifest_envelope: self.use_manifest_envelope,
         }
     }
 
@@ -1244,6 +1286,13 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
     /// [`DbBuilder::with_boundary_trust_window`]).
     pub fn with_boundary_trust_window(mut self, window: Duration) -> Self {
         self.boundary_trust_window = Some(window);
+        self
+    }
+
+    /// Encodes manifests written by GC (checkpoint expiry and parent detach) in
+    /// Cairnflow's `0xCF02` vendor envelope.
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
         self
     }
 
@@ -1304,10 +1353,11 @@ impl<P: Into<Path>> GarbageCollectorBuilder<P> {
         let boundary_trust = self
             .boundary_trust_window
             .map(|w| (w, self.system_clock.clone()));
-        let manifest_store = Arc::new(ManifestStore::new_with_boundary_trust(
+        let manifest_store = Arc::new(ManifestStore::new_with_options(
             &path,
             retrying_main_object_store.clone(),
             boundary_trust.clone(),
+            self.use_manifest_envelope,
         ));
         let compactions_store = Arc::new(CompactionsStore::new_with_boundary_trust(
             &path,
@@ -2415,6 +2465,7 @@ pub struct CloneBuilder<R: RangeBounds<Bytes> + Clone = (Bound<Bytes>, Bound<Byt
     projection_ranges: Option<Vec<R>>,
     segment_filter: Option<SegmentFilterFn>,
     segment_projection: Option<SegmentProjectionFn>,
+    use_manifest_envelope: bool,
 }
 
 impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
@@ -2434,7 +2485,15 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
             projection_ranges: None,
             segment_filter: None,
             segment_projection: None,
+            use_manifest_envelope: false,
         }
+    }
+
+    /// Encodes manifests written during clone operations in Cairnflow's `0xCF02` vendor
+    /// envelope (see [`DbBuilder::with_manifest_envelope`]).
+    pub fn with_manifest_envelope(mut self, enabled: bool) -> Self {
+        self.use_manifest_envelope = enabled;
+        self
     }
 
     pub fn with_clone_path(mut self, clone_path: Path) -> Self {
@@ -2537,7 +2596,7 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
                 fp_registry.clone(),
             ))
         };
-        crate::clone::create_clone(
+        crate::clone::create_clone_with_envelope(
             self.sources,
             self.clone_path,
             self.object_store,
@@ -2549,6 +2608,7 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
             self.projection_ranges,
             self.segment_filter,
             self.segment_projection,
+            self.use_manifest_envelope,
         )
         .await
         .map_err(crate::Error::from)
