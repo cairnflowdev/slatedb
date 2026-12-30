@@ -617,6 +617,12 @@ impl GarbageCollector {
                 all_ok = false;
             }
         }
+        // If clock skew crossed the pause threshold mid-cycle, individual tasks returned
+        // `Ok(())` with deletions filtered out — return `false` so `IdleSkip` does not
+        // suppress subsequent GC cycles.
+        if self.gc_filter.as_ref().is_some_and(|f| f.should_pause()) {
+            return false;
+        }
         all_ok
     }
 
