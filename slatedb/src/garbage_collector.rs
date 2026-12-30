@@ -694,7 +694,7 @@ impl GarbageCollector {
             );
             false
         } else {
-            true
+            !self.gc_filter.as_ref().is_some_and(|f| f.should_pause())
         }
     }
 
